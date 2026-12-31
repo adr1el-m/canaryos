@@ -1,0 +1,7 @@
+# AdmiralOS image build settings for Raspberry Pi 5 (`admrl build`)
+board: rpi
+format: img
+telemetry: on
+
+# Healthy baseline workload booted on initial flash (and restored on rollback)
+compose: docker-compose.yml

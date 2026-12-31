@@ -1,0 +1,40 @@
+# CanaryOS v2.0.0-yolo — Deliberately Cursed "Friday 5 PM Vibe-Coded" Release
+# Deploying this enters AdmiralOS's 3-minute probation window, lowers the Foam Anvil
+# of Tech Debt, snaps a face-free Black-Box Cage Crash-Cam frame into /data, trips the
+# Physical Safety Invariant (/healthz -> 503), and triggers AdmiralOS AUTOMATIC ROLLBACK
+# back to v1.0.0-safe (which rewinds the anvil & prints the Color Postmortem Certificate!).
+services:
+  canaryos:
+    image: ghcr.io/adr1el-m/canaryos:latest
+    network_mode: "host"
+    restart: always
+    x-admrl:
+      tty: true
+    environment:
+      PORT: "8080"
+      CANARY_DATA_DIR: "/data"
+      TMPDIR: "/data/tmp"
+      RELEASE_VERSION: "2.0.0-yolo"
+      RELEASE_CHANNEL: "cursed_yolo"
+      COMMIT_AUTHOR: "adr1el-m"
+      COMMIT_SHA: "badc0de"
+      COMMIT_MESSAGE: "fix: trust me bro - disable servo damping & ship on friday 5pm"
+      REPO_URL: "https://github.com/adr1el-m/canaryos"
+      SIMULATE_HARDWARE: "auto"
+      SERIAL_PORT: "auto"
+      CAMERA_DEVICE: "/dev/video0"
+      AUDIO_DEVICE: "auto"
+      HDMI_HUD_ENABLED: "auto"
+      PRINTER_ENABLED: "auto"
+      PRINTER_QUEUE_NAME: "Epson_L3110"
+    volumes:
+      - canary-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 1
+      start_period: 5s
+
+volumes:
+  canary-data:

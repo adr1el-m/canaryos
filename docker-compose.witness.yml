@@ -1,0 +1,25 @@
+# Optional 2nd AdmiralOS Device Workload ("blackbox-coroner")
+# Deploy to a second AdmiralOS node (e.g., an x86_64 VM/mini-PC or second Pi in the same fleet)
+# to continuously audit barnaby-prime across crashes and record exact rollback downtime.
+services:
+  blackbox-coroner:
+    image: ghcr.io/adr1el-m/canaryos:latest
+    network_mode: "host"
+    restart: always
+    environment:
+      NODE_ROLE: "witness"
+      PORT: "8090"
+      TARGET_CANARY_URL: "http://barnaby-prime.local:8080"
+      CANARY_DATA_DIR: "/data"
+      TMPDIR: "/data/tmp"
+    volumes:
+      - witness-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 2
+      start_period: 5s
+
+volumes:
+  witness-data:

@@ -1,0 +1,38 @@
+# CanaryOS v1.0.0-safe — Known-Good Production Release
+# Deploy via Dashboard ("Import docker-compose.yml") or CLI:
+#   admrl local apply <device> --compose docker-compose.yml
+services:
+  canaryos:
+    image: ghcr.io/adr1el-m/canaryos:latest
+    network_mode: "host"
+    restart: always
+    x-admrl:
+      tty: true   # Grants VT3 KMS/DRM access for the 7-inch HDMI monitor HUD
+    environment:
+      PORT: "8080"
+      CANARY_DATA_DIR: "/data"
+      TMPDIR: "/data/tmp"
+      RELEASE_VERSION: "1.0.0-safe"
+      RELEASE_CHANNEL: "safe"
+      COMMIT_AUTHOR: "adr1el-m"
+      COMMIT_SHA: "7f4e2a1"
+      COMMIT_MESSAGE: "feat: stable canary supervisor with physical safety invariants"
+      REPO_URL: "https://github.com/adr1el-m/canaryos"
+      SIMULATE_HARDWARE: "auto"
+      SERIAL_PORT: "auto"
+      CAMERA_DEVICE: "/dev/video0"
+      AUDIO_DEVICE: "auto"
+      HDMI_HUD_ENABLED: "auto"
+      PRINTER_ENABLED: "auto"
+      PRINTER_QUEUE_NAME: "Epson_L3110"
+    volumes:
+      - canary-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 1
+      start_period: 8s
+
+volumes:
+  canary-data:
