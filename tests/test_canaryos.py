@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import pytest
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -43,8 +44,8 @@ def test_healthy_boot_and_edgewire_endpoints(tmp_path: Path) -> None:
 
         r_ui = client.get("/")
         assert r_ui.status_code == 200
-        assert "CANARYOS // BARNABY" in r_ui.text
-        assert "Face-Free" in r_ui.text
+        assert "CanaryOS" in r_ui.text
+        assert "Barnaby" in r_ui.text
 
         r_hud = client.get("/api/hud.jpg")
         assert r_hud.status_code == 200
@@ -83,6 +84,13 @@ def test_cursed_probation_trips_safety_and_rolls_back_with_crashcam_pdf(tmp_path
     assert len(snapshots) == 1
     assert snapshots[0].stat().st_size > 1000
 
+    original = cursed_cfg.pending_rollback_file.read_bytes()
+    with TestClient(create_app(cursed_cfg, enable_voice_output=False)) as retry:
+        time.sleep(0.2)
+        assert retry.get("/healthz").status_code == 503
+        assert retry.get("/api/status").json()["mcu"]["target_anvil_pct"] == 0
+        assert original == cursed_cfg.pending_rollback_file.read_bytes()
+
     safe_cfg = _make_settings(
         tmp_path,
         release_version="1.0.0-safe",
@@ -92,9 +100,10 @@ def test_cursed_probation_trips_safety_and_rolls_back_with_crashcam_pdf(tmp_path
     safe_app = create_app(safe_cfg, enable_voice_output=False)
 
     with TestClient(safe_app) as client:
+        wait_for(client, lambda s: s["has_postmortem_pdf"])
         r_health = client.get("/healthz")
         assert r_health.status_code == 200
-        assert r_health.json()["mode"] == "ROLLED_BACK_SAFE"
+        assert r_health.json()["mode"] == "RECOVERED"
 
         status = client.get("/api/status").json()
         assert status["mcu"]["target_anvil_pct"] == 0.0
@@ -143,3 +152,83 @@ def test_witness_node_role(tmp_path: Path) -> None:
         w = client.get("/api/witness")
         assert w.status_code == 200
         assert w.json()["role"] == "witness"
+
+
+def wait_for(client, predicate, timeout=4):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = client.get("/api/status").json()
+        if predicate(state):
+            return state
+        time.sleep(.03)
+    pytest.fail(str(state))
+
+
+def test_full_travel_no_manual_injection(tmp_path):
+    cfg = _make_settings(tmp_path)
+    with TestClient(create_app(cfg, enable_voice_output=False)) as client:
+        assert client.post("/api/drill/start").status_code == 200
+        assert client.post("/api/drill/start").status_code == 409
+        trip = wait_for(client, lambda s: s["safety_tripped"], 7)
+        assert trip["trip_reason"].startswith("ANVIL_CLEARANCE_CRITICAL")
+        assert trip["mcu"]["target_anvil_pct"] == 0
+        assert not trip["has_postmortem_pdf"]
+        assert client.get("/healthz").status_code == 503
+        recovered = wait_for(client, lambda s: s["has_postmortem_pdf"], 7)
+        assert recovered["http_health_code"] == 200
+        assert recovered["mcu"]["anvil_pct"] == 0
+        incident = client.get("/api/postmortems/latest.json").json()
+        assert incident["home_confirmed"] and incident["simulated"]
+        assert incident["source"] == "Local drill"
+        assert 84 <= incident["anvil_pct"] <= 87
+        assert not cfg.pending_rollback_file.exists()
+        assert client.post("/api/drill/start").status_code == 200
+        client.post("/api/drill/reset")
+        wait_for(client, lambda s: s["mode"] == "RECOVERED" and not s["report_busy"])
+        assert len(list(cfg.incidents_dir.glob("incident_*.json"))) == 2
+
+
+def test_no_uno_never_substitutes_simulation(tmp_path):
+    cfg = _make_settings(tmp_path, simulate_hardware="false", serial_port="/missing/uno",
+                         camera_device="/dev/video99999")
+    with TestClient(create_app(cfg, enable_voice_output=False)) as client:
+        assert client.get("/healthz").status_code == 503
+        assert client.post("/api/drill/start").status_code == 403
+        assert client.post("/api/sim/clear_faults").status_code == 403
+        state = client.get("/api/status").json()
+        assert not state["mcu"]["simulated"]
+        assert state["mcu"]["target_anvil_pct"] == 0
+
+
+def test_physical_gate_and_loss_of_feedback(tmp_path):
+    cfg = _make_settings(tmp_path, simulate_hardware="false", serial_port="/missing/uno",
+                         camera_device="/dev/video99999")
+    app = create_app(cfg, enable_voice_output=False)
+    with TestClient(app) as client:
+        mcu = app.state.supervisor.mcu
+        sample = dict(t="STATE", protocol=2, home=1, steps=0, peak=0, armed=0, stroke=1024,
+                      fault=0, head_deg=90, limit_hit=0, ldr=600, temp_c=25, tilt_hits=0)
+        assert not mcu.accept_sample(dict(sample, temp_c=float("nan")))
+        assert not mcu.accept_sample({"t": "STATE"})
+        assert mcu.accept_sample(sample)
+        wait_for(client, lambda s: s["mode"] == "HEALTHY")
+        assert mcu.accept_sample(dict(sample, armed=1))
+        wait_for(client, lambda s: s["mcu"]["target_anvil_pct"] > 0)
+        assert mcu.accept_sample(dict(sample, armed=1, home=0, steps=100))
+        lost = wait_for(client, lambda s: s["safety_tripped"])
+        assert lost["trip_reason"] == "UNO_OFFLINE"
+        assert lost["mcu"]["target_anvil_pct"] == 0
+        assert mcu.accept_sample(dict(sample, home=0))
+        time.sleep(.18)
+        assert not client.get("/api/status").json()["has_postmortem_pdf"]
+        for _ in range(3):
+            assert mcu.accept_sample(sample)
+            time.sleep(.08)
+        wait_for(client, lambda s: s["has_postmortem_pdf"])
+
+
+def test_reject_ambiguous_hardware_and_bad_thresholds(tmp_path):
+    with pytest.raises(ValueError):
+        _make_settings(tmp_path, simulate_hardware="auto")
+    with pytest.raises(ValueError):
+        _make_settings(tmp_path, danger_anvil_pct=99)

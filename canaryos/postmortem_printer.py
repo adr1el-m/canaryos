@@ -39,6 +39,8 @@ class PostmortemPrinter:
         self.postmortems_dir.mkdir(parents=True, exist_ok=True)
 
     def generate_and_print(self, incident: dict) -> dict:
+        if not incident.get("home_confirmed"):
+            raise ValueError("Home must be confirmed before issuing a certificate")
         incident_id = str(incident.get("incident_id", datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")))
         pdf_path = self.postmortems_dir / f"postmortem_{incident_id}.pdf"
         png_path = self.postmortems_dir / f"postmortem_{incident_id}.png"
@@ -64,223 +66,91 @@ class PostmortemPrinter:
             "latest_png": str(latest_png),
             **print_result,
         }
-        logger.info("Generated Rollback Postmortem Certificate %s (%s)", incident_id, print_result["print_status"])
+        logger.info("Generated incident report %s (%s)", incident_id, print_result["print_status"])
         return result
 
     @staticmethod
     def _make_qr(url: str) -> Image.Image:
-        qr = qrcode.QRCode(box_size=6, border=2)
+        qr = qrcode.QRCode(box_size=6, border=4)
         qr.add_data(url)
         qr.make(fit=True)
         return qr.make_image(fill_color="black", back_color="white").convert("RGB")
 
-    def _render_pdf(
-        self,
-        pdf_path: Path,
-        *,
-        incident: dict,
-        snapshot_file: Path,
-        qr_img: Image.Image,
-    ) -> None:
-        w, h = A4  # 595.27 x 841.89 pt
-        c = canvas.Canvas(str(pdf_path), pagesize=A4)
+    def _render_pdf(self, pdf_path, *, incident, snapshot_file, qr_img):
+        i = incident
+        pdf = canvas.Canvas(str(pdf_path), pagesize=A4)
+        pdf.setTitle("Barnaby | Certificate of survival")
+        pdf.setAuthor("CanaryOS")
+        ink, muted, accent = "#1D2724", "#53605A", "#FFCF36"
 
-        # Outer border
-        c.setStrokeColor(colors.HexColor("#1E293B"))
-        c.setLineWidth(3)
-        c.rect(20, 20, w - 40, h - 40)
+        def label(x, y, value, size=11, font="Helvetica", color=ink):
+            pdf.setFillColor(colors.HexColor(color))
+            pdf.setFont(font, size)
+            pdf.drawString(x, y, str(value))
 
-        # Header banner
-        c.setFillColor(colors.HexColor("#991B1B"))
-        c.rect(20, h - 115, w - 40, 95, stroke=0, fill=1)
-        c.setFillColor(colors.white)
-        c.setFont("Helvetica-Bold", 20)
-        c.drawCentredString(w / 2, h - 58, "ADMIRALOS AUTOMATIC ROLLBACK")
-        c.setFont("Helvetica-Bold", 14)
-        c.drawCentredString(w / 2, h - 80, "OFFICIAL CERTIFICATE OF CANARY SURVIVAL & INCIDENT POSTMORTEM")
-        c.setFont("Helvetica", 10)
-        c.drawCentredString(
-            w / 2,
-            h - 100,
-            f"Incident #{incident.get('incident_id')}  |  Restored Target: {incident.get('restored_version', '1.0.0-safe')}",
-        )
+        def rule(y):
+            pdf.setStrokeColor(colors.HexColor(ink))
+            pdf.line(42, y, 553, y)
 
-        # Emerald survival stamp ribbon
-        c.setFillColor(colors.HexColor("#065F46"))
-        c.rect(36, h - 156, w - 72, 28, stroke=0, fill=1)
-        c.setFillColor(colors.HexColor("#ECFDF5"))
-        c.setFont("Helvetica-Bold", 9.5)
-        c.drawCentredString(
-            w / 2,
-            h - 145,
-            "BARNABY STATUS: ALIVE & UNCRUSHED  //  PHYSICAL HEALTHCHECK INTERCEPTED PROBATION FAILURE",
-        )
-
-        # Black-Box Cage Crash-Cam Evidence Box (Left — 100% Face-Free!)
-        c.setStrokeColor(colors.HexColor("#DC2626"))
-        c.setLineWidth(2)
-        c.rect(36, h - 410, 260, 232, stroke=1, fill=0)
+        kind = "Simulation" if i["simulated"] else "Physical rig"
+        label(42, 789, "CanaryOS", 19, "Helvetica-Bold")
+        label(340, 789, i["incident_id"], 11, "Courier")
+        rule(776)
+        label(40, 718, "Certificate of survival", 45, "Helvetica-Bold")
+        label(42, 684, f'{kind}   /   {i["source"]}   /   {i["timestamp_utc"]}', 12)
+        pdf.setFillColor(colors.HexColor(accent))
+        pdf.rect(42, 616, 511, 43, fill=1, stroke=0)
+        label(54, 632, "Barnaby", 17, "Helvetica-Bold")
+        label(325, 632, "Cleared for another shift", 15, "Helvetica-Bold")
         if snapshot_file.is_file():
-            c.drawImage(
-                ImageReader(str(snapshot_file)),
-                42,
-                h - 384,
-                width=248,
-                height=186,
-                preserveAspectRatio=True,
-                anchor="c",
-            )
-        c.setFillColor(colors.HexColor("#DC2626"))
-        c.setFont("Helvetica-Bold", 9.5)
-        c.drawCentredString(166, h - 402, "EVIDENCE A: BLACK-BOX CAGE CRASH-CAM")
-
-        # Forensic Summary Panel (Right)
-        c.setFillColor(colors.HexColor("#0F172A"))
-        c.setFont("Helvetica-Bold", 12)
-        c.drawString(312, h - 196, "FORENSIC ROLLBACK TELEMETRY")
-
-        rows = [
-            ("UTC Timestamp", str(incident.get("timestamp_utc", ""))),
-            ("Rejected Release", f"{incident.get('failed_version', '2.0.0-yolo')} ({incident.get('commit_sha', 'badc0de')})"),
-            ("Restored Release", str(incident.get("restored_version", "1.0.0-safe"))),
-            ("Commit Author", f"@{incident.get('commit_author', 'adr1el-m')}"),
-            ("Safety Trip Cause", str(incident.get("trip_reason", "PHYSICAL_LIMIT_SWITCH"))),
-            ("Anvil Descent Peak", f"{float(incident.get('anvil_pct', 85.0)):.1f}% (Danger >= 84.0%)"),
-            ("Optical LDR Beam", f"{incident.get('ldr_raw', 165)} / 1023"),
-            ("Perch Vibration", f"{incident.get('tilt_hits', 5)} ball-switch hits"),
-            ("Cage Temperature", f"{incident.get('temp_c', 26.5)} C"),
-        ]
-
-        y = h - 220
-        for key, val in rows:
-            c.setFont("Helvetica-Bold", 9.5)
-            c.setFillColor(colors.HexColor("#334155"))
-            c.drawString(312, y, f"{key}:")
-            c.setFont("Helvetica", 9.5)
-            c.setFillColor(colors.HexColor("#0F172A"))
-            c.drawString(414, y, val[:32])
-            y -= 20
-
-        # Offending Commit Blame Callout
-        c.setFillColor(colors.HexColor("#FEF2F2"))
-        c.setStrokeColor(colors.HexColor("#EF4444"))
-        c.rect(36, h - 500, w - 72, 68, stroke=1, fill=1)
-        c.setFillColor(colors.HexColor("#991B1B"))
-        c.setFont("Helvetica-Bold", 11)
-        c.drawString(48, h - 452, "OFFENDING COMMIT MESSAGE CAUGHT IN PROBATION:")
-        c.setFont("Courier-Bold", 10.5)
-        c.setFillColor(colors.HexColor("#1E293B"))
-        c.drawString(48, h - 474, str(incident.get("commit_message", ""))[:76])
-        c.setFont("Helvetica-Oblique", 9)
-        c.drawString(
-            48,
-            h - 491,
-            "Remediation: AdmiralOS detected 3 probation health failures, aborted rollout offline, and rewound Doom Winch to 0%.",
-        )
-
-        # Barnaby's Official Roast Statement
-        c.setFillColor(colors.HexColor("#F8FAFC"))
-        c.setStrokeColor(colors.HexColor("#CBD5E1"))
-        c.rect(36, h - 610, w - 72, 92, stroke=1, fill=1)
-        c.setFillColor(colors.HexColor("#0F172A"))
-        c.setFont("Helvetica-Bold", 11)
-        c.drawString(48, h - 538, "STATEMENT FROM BARNABY (CHIEF PRODUCTION CANARY):")
-        c.setFont("Helvetica", 10)
-        roast = str(
-            incident.get(
-                "barnaby_quote",
-                "You pushed unverified motor gains straight to my birdcage, watched a foam anvil drop toward my hard hat, "
-                "and AdmiralOS had to save my feathers automatically. Please write unit tests before touching deploy again.",
-            )
-        )
-        wrapped_roast = textwrap.wrap(roast, width=84)[:3]
-        ry = h - 560
-        for rline in wrapped_roast:
-            c.drawString(48, ry, rline)
-            ry -= 16
-
-        # Footer with QR code & verification stamp
-        c.drawImage(ImageReader(qr_img), 36, 42, width=110, height=110)
-        c.setFont("Helvetica-Bold", 11)
-        c.setFillColor(colors.HexColor("#0F172A"))
-        c.drawString(160, 128, "REPRODUCE THIS BUILD ON ADMIRALOS")
-        c.setFont("Helvetica", 9.5)
-        c.setFillColor(colors.HexColor("#334155"))
-        c.drawString(160, 110, f"Repository: {incident.get('repo_url', 'https://github.com/adr1el-m/canaryos')}")
-        c.drawString(160, 94, "GitHub Topic: holiday-pi-bake-off")
-        c.drawString(160, 78, "Hardware Stack: Raspberry Pi 5 + Arduino UNO R3 + USB V4L2 + Epson L3110")
-        c.setFont("Helvetica-Bold", 10)
-        c.setFillColor(colors.HexColor("#065F46"))
-        c.drawString(160, 54, "VERIFIED AUTONOMOUS HARDWARE ROLLBACK  //  ZERO CANARIES HARMED")
-
-        c.showPage()
-        c.save()
+            pdf.drawImage(str(snapshot_file), 42, 380, 292, 219, preserveAspectRatio=True)
+        else:
+            label(42, 488, "No frame available")
+        label(42, 363, "Cage camera" if i["camera_live"] else "Illustration from telemetry", 10, color=muted)
+        for index, (name, value) in enumerate([
+            ("Travel at trip", f'{i["anvil_pct"]:.1f}%'),
+            ("Trip to confirmed home", f'{i["recovery_s"]:.2f} s'),
+            ("Temperature", f'{i["temp_c"]:.1f} C'),
+            ("Light / vibration", f'{i["ldr_raw"]} ADC  /  {i["tilt_hits"]} hits'),
+        ]):
+            y = 584 - 57 * index
+            label(355, y, name, 11, color=muted)
+            label(355, y - 23, value, 18, "Helvetica-Bold")
+        rule(345)
+        label(42, 317, "Trigger", 12, "Helvetica-Bold")
+        for n, line in enumerate(textwrap.wrap(i["trip_reason"].replace("_"," ").lower(), 64)[:3]):
+            label(164, 317 - n * 14, line, 10, "Courier")
+        for n, (name, value) in enumerate([
+            ("At trip", i["failed_version"]), ("At recovery", i["restored_version"]),
+            ("Source revision", i["commit_sha"][:40]),
+        ]):
+            label(42, 260-24*n, name, 12, "Helvetica-Bold")
+            label(164, 260-24*n, value[:48], 11, "Courier")
+        rule(190)
+        pdf.drawImage(ImageReader(qr_img), 42, 66, 100, 100)
+        label(164, 144, "Build notes and source", 13, "Helvetica-Bold")
+        label(164, 123, i["repo_url"], 10, "Courier")
+        label(164, 92, "This report records the controller's observations.", 11, color=muted)
+        label(164, 76, "Check Admiral workload history to verify a rollback.", 11, color=muted)
+        pdf.showPage()
+        pdf.save()
 
     @staticmethod
-    def _render_png(
-        png_path: Path,
-        *,
-        incident: dict,
-        snapshot_file: Path,
-        qr_img: Image.Image,
-    ) -> None:
-        img = Image.new("RGB", (900, 1200), (252, 252, 253))
-        draw = ImageDraw.Draw(img)
-        font = ImageFont.load_default()
-
-        draw.rectangle([18, 18, 882, 1182], outline=(30, 41, 59), width=4)
-        draw.rectangle([18, 18, 882, 150], fill=(153, 27, 27))
-        draw.text((220, 46), "ADMIRALOS AUTOMATIC ROLLBACK CERTIFICATE", fill=(255, 255, 255), font=font)
-        draw.text(
-            (185, 78),
-            f"INCIDENT #{incident.get('incident_id')}  |  RESTORED: {incident.get('restored_version', '1.0.0-safe')}",
-            fill=(254, 226, 226),
-            font=font,
-        )
-        draw.rectangle([38, 168, 862, 212], fill=(6, 95, 70))
-        draw.text(
-            (130, 184),
-            "BARNABY STATUS: ALIVE & UNCRUSHED // PHYSICAL HEALTHCHECK SAVED THE CAGE",
-            fill=(236, 253, 245),
-            font=font,
-        )
-
+    def _render_png(png_path, *, incident, snapshot_file, qr_img):
+        card = Image.new("RGB", (860, 620), "#F6F4EB")
+        d = ImageDraw.Draw(card)
+        d.rectangle((0,0,859,78), fill="#FFCF36")
+        d.text((28,18), "Barnaby  /  Certificate of survival", font=ImageFont.load_default(size=35), fill="#1D2724")
         if snapshot_file.is_file():
-            try:
-                mug = Image.open(snapshot_file).convert("RGB").resize((390, 292))
-                img.paste(mug, (42, 238))
-            except Exception:
-                pass
-        draw.rectangle([40, 236, 434, 532], outline=(220, 38, 38), width=3)
-        draw.text((76, 542), "EVIDENCE A: BLACK-BOX CAGE CRASH-CAM SNAPSHOT", fill=(185, 28, 28), font=font)
-
-        details = [
-            f"UTC Time:       {incident.get('timestamp_utc', '')}",
-            f"Failed Build:   {incident.get('failed_version', '2.0.0-yolo')} ({incident.get('commit_sha', 'badc0de')})",
-            f"Restored Build: {incident.get('restored_version', '1.0.0-safe')}",
-            f"Author:         @{incident.get('commit_author', 'adr1el-m')}",
-            f"Trip Reason:    {incident.get('trip_reason', '')}",
-            f"Anvil Peak:     {float(incident.get('anvil_pct', 85.0)):.1f}%",
-            f"LDR Beam:       {incident.get('ldr_raw', 165)} / 1023",
-            f"Vibration Hits: {incident.get('tilt_hits', 5)}",
-            f"Cage Temp:      {incident.get('temp_c', 26.5)} C",
-        ]
-        y = 248
-        for line in details:
-            draw.text((462, y), line, fill=(15, 23, 42), font=font)
-            y += 32
-
-        draw.rectangle([40, 590, 860, 700], fill=(254, 242, 242), outline=(239, 68, 68), width=2)
-        draw.text((58, 608), "OFFENDING COMMIT MESSAGE CAUGHT IN PROBATION:", fill=(153, 27, 27), font=font)
-        draw.text((58, 642), str(incident.get("commit_message", ""))[:95], fill=(30, 41, 59), font=font)
-
-        qr_resized = qr_img.resize((160, 160))
-        img.paste(qr_resized, (42, 985))
-        draw.text((224, 1025), f"Repo: {incident.get('repo_url', '')}", fill=(15, 23, 42), font=font)
-        draw.text((224, 1055), "Topic: holiday-pi-bake-off  |  Printed via CUPS ESC/P-R (Epson L3110)", fill=(51, 65, 85), font=font)
-        draw.text((224, 1090), "ZERO CANARIES WERE HARMED IN THIS DEPLOYMENT.", fill=(6, 95, 70), font=font)
-
-        img.save(png_path, format="PNG")
+            with Image.open(snapshot_file) as snap:
+                card.paste(snap.resize((560,420)), (28,100))
+        card.paste(qr_img.resize((180,180), Image.Resampling.NEAREST), (622,318))
+        source = "Simulation" if incident["simulated"] else "Physical rig"
+        d.multiline_text((616,108), f'{source}\n{incident["source"]}\n\nTrip  {incident["anvil_pct"]}%\nHome  {incident["recovery_s"]} s',
+                         font=ImageFont.load_default(size=21), fill="#1D2724", spacing=10)
+        d.text((28,550), incident["incident_id"] + "   /   " + incident["timestamp_utc"],
+               font=ImageFont.load_default(size=21), fill="#1D2724")
+        card.save(png_path)
 
     def _dispatch_to_cups(self, pdf_path: Path) -> dict:
         if self.printer_enabled == "false":
@@ -324,7 +194,7 @@ class PostmortemPrinter:
                 check=False,
             )
             if job.returncode == 0:
-                return {"print_status": "printed_to_cups", "print_detail": job.stdout.strip()}
+                return {"print_status": "queued", "print_detail": job.stdout.strip()}
             return {"print_status": "cups_error", "print_detail": job.stderr.strip() or job.stdout.strip()}
         except Exception as exc:
             return {"print_status": "cups_error", "print_detail": str(exc)}

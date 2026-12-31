@@ -139,11 +139,12 @@ class VisionEngine:
         with self._lock:
             base = (
                 self._latest_rgb.copy()
-                if self._latest_rgb is not None
-                else self._render_synthetic_cage_frame(time.monotonic(), anvil_pct=max(84.0, anvil_pct), panic=True)
+                if self._state.camera_live and self._latest_rgb is not None
+                else self._render_synthetic_cage_frame(time.monotonic(), anvil_pct=anvil_pct, panic=True)
             )
-            box = self._motion_box
+            box = self._motion_box if self._state.camera_live else None
 
+        live = self.snapshot().camera_live
         annotated = self._annotate_crashcam_overlay(
             base,
             motion_box=box,
@@ -153,6 +154,8 @@ class VisionEngine:
             trip_reason=trip_reason,
             anvil_pct=anvil_pct,
         )
+        if not live:
+            ImageDraw.Draw(annotated).text((14, 55), "SCHEMATIC", fill="white", font=ImageFont.load_default(size=17))
         output_path.parent.mkdir(parents=True, exist_ok=True)
         annotated.save(output_path, format="JPEG", quality=90)
         logger.info("Saved face-free Black-Box Cage Crash-Cam snapshot to %s", output_path)
@@ -308,7 +311,7 @@ class VisionEngine:
         # 84% laser safety tripwire line
         trip_y = int(42 + 0.84 * 195) + 56
         draw.line([(136, trip_y), (504, trip_y)], fill=(248, 113, 113), width=2)
-        draw.text((146, trip_y - 14), "84% HARD-HAT SAFETY TRIPWIRE", fill=(248, 113, 113), font=font)
+        draw.text((146, trip_y - 14), "Reference mark (84%)", fill=(248, 113, 113), font=font)
 
         # Perch & Barnaby the Hard-Hatted Canary (zero human faces!)
         draw.rounded_rectangle([170, 386, 470, 398], radius=5, fill=(180, 83, 9))
@@ -326,7 +329,7 @@ class VisionEngine:
         draw.ellipse([bx + 11, by - 8 + pupil_dy, bx + 15, by - 4 + pupil_dy], fill=(15, 23, 42))
         draw.polygon([(bx - 9, by + 6), (bx + 9, by + 6), (bx, by + 20)], fill=(234, 88, 12))
 
-        draw.text((14, 10), "CAGE CRASH-CAM // FACE-FREE PRIVACY SHIELD ACTIVE", fill=(125, 211, 252), font=font)
+        draw.text((14, 10), "SCHEMATIC  /  NO CAMERA", fill=(125, 211, 252), font=font)
         return img
 
     @staticmethod
@@ -338,7 +341,7 @@ class VisionEngine:
     ) -> Image.Image:
         draw = ImageDraw.Draw(img)
         font = ImageFont.load_default()
-        badge = "USB CAGE CAM LIVE (FACE-SHIELD ON)" if live else "TWIN CAGE CRASH-CAM (FACE-FREE)"
+        badge = "USB camera" if live else "Travel model"
         draw.rectangle([10, 444, 340, 470], fill=(12, 18, 28))
         draw.text((18, 451), f"{badge} | ANVIL {anvil_pct:.0f}%", fill=(90, 240, 165), font=font)
         if motion_box is not None:
@@ -365,13 +368,13 @@ class VisionEngine:
         draw.rectangle([0, 0, img.width, 46], fill=(175, 22, 34))
         draw.text(
             (12, 8),
-            f"BLACK-BOX CAGE CRASH-CAM // PROBATION INTERCEPT // {release_version}",
+            f"Controller event  / {release_version}",
             fill=(255, 255, 255),
             font=font,
         )
         draw.text(
             (12, 24),
-            f"ANVIL HALTED AT {anvil_pct:.1f}%   BUILD: @{commit_author}   TIME: {ts}",
+            f"TRAVEL AT TRIP {anvil_pct:.1f}%   BUILD: @{commit_author}   TIME: {ts}",
             fill=(255, 232, 210),
             font=font,
         )
@@ -379,9 +382,9 @@ class VisionEngine:
         if motion_box is not None:
             x, y, w, h = motion_box
             draw.rectangle([x, y, x + w, y + h], outline=(255, 72, 72), width=4)
-            draw.text((x, max(50, y - 16)), "ANVIL INTERCEPTED HERE", fill=(255, 110, 110), font=font)
+            draw.text((x, max(50, y - 16)), "Motion", fill=(255, 110, 110), font=font)
 
         draw.rectangle([0, img.height - 54, img.width, img.height], fill=(18, 18, 24))
         draw.text((12, img.height - 44), f"TRIP: {trip_reason}", fill=(255, 110, 110), font=font)
-        draw.text((12, img.height - 24), f"COMMIT: {commit_message[:74]}", fill=(230, 230, 240), font=font)
+        draw.text((12, img.height - 24), f"Configuration: {commit_message[:74]}", fill=(230, 230, 240), font=font)
         return img

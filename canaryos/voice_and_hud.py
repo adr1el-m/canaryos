@@ -265,46 +265,21 @@ class HdmiHudRenderer:
     def _render_pil_frame(self, state: dict, t: float) -> Image.Image:
         mode = str(state.get("mode", "HEALTHY"))
         mcu = state.get("mcu", {})
-        vision = state.get("vision", {})
-        anvil_pct = float(mcu.get("anvil_pct", 0.0))
+        anvil_pct = float(mcu.get("anvil_pct", 0))
         head_deg = int(mcu.get("head_deg", 90))
-        temp_c = float(mcu.get("temp_c", 26.5))
-        tilt_hits = int(mcu.get("tilt_hits", 0))
-        release_ver = str(state.get("release_version", "1.0.0-safe"))
-        subtitle = str(state.get("subtitle", "All production systems nominal."))
-
-        panic = mode in {"PROBATION_CHAOS", "SAFETY_TRIPPED", "CHAOS_DRILL"}
-        recovered = mode == "ROLLED_BACK_SAFE"
-
-        if panic:
-            flash = int(18 * (0.5 + 0.5 * math.sin(t * 14.0)))
-            bg = (44 + flash, 12, 18)
-            accent = (255, 72, 72)
-            banner_txt = f"RED ALERT // PROBATION FAILURE // {release_ver}"
-        elif recovered:
-            bg = (12, 38, 28)
-            accent = (56, 238, 152)
-            banner_txt = f"SAVED BY ADMIRALOS ROLLBACK // {release_ver}"
-        else:
-            bg = (14, 20, 32)
-            accent = (68, 198, 255)
-            banner_txt = f"CANARYOS PROD GUARDIAN // {release_ver} // HEALTHY"
-
+        subtitle = str(state.get("subtitle", ""))
+        panic = mode in {"PROBATION_CHAOS", "SAFETY_TRIPPED", "CHAOS_DRILL", "RETURNING"}
+        bg = "#1D2724"
+        accent = "#FF8865" if panic or state.get("http_health_code") == 503 else "#FFCF36"
         img = Image.new("RGB", (self.WIDTH, self.HEIGHT), bg)
         draw = ImageDraw.Draw(img)
-        font = ImageFont.load_default()
-
-        # Top telemetry bar
-        draw.rectangle([0, 0, self.WIDTH, 42], fill=(8, 12, 20))
-        draw.rectangle([0, 40, self.WIDTH, 43], fill=accent)
-        draw.text((16, 14), banner_txt, fill=accent, font=font)
-        draw.text(
-            (580, 14),
-            f"TEMP {temp_c:.1f}C | HEAD {head_deg}deg",
-            fill=(210, 220, 235),
-            font=font,
-        )
-
+        font = ImageFont.load_default(size=20)
+        label = "Simulation" if mcu.get("simulated") else "Physical rig"
+        phase = {"CHAOS_DRILL":"Local drill","HEALTHY":"On duty","PROBATION_CHAOS":"Fault configuration",
+                 "SAFETY_TRIPPED":"Fault latched","WAITING":"Check rig","RETURNING":"Returning home",
+                 "RECOVERED":"Back on duty"}.get(mode,mode)
+        draw.text((20,14), label, fill=accent, font=font)
+        draw.text((780,14), phase, anchor="ra", fill=accent, font=font)
         # Barnaby's giant yellow hard-hatted expressive eyes (center stage!)
         gaze_offset = int(((90 - head_deg) / 55.0) * 34)
         jitter_x = int(7 * math.sin(t * 33.0)) if panic else 0
@@ -313,7 +288,7 @@ class HdmiHudRenderer:
         # Yellow safety hard-hat dome above eyes
         draw.pieslice([215, 58, 585, 195], 180, 360, fill=(248, 198, 34), outline=(255, 226, 110), width=3)
         draw.rectangle([190, 120, 610, 136], fill=(230, 174, 18))
-        draw.text((352, 92), "CANARY #01", fill=(30, 26, 12), font=font)
+        draw.text((357, 89), "Barnaby", fill=(30, 26, 12), font=font)
 
         blink = (not panic) and (int(t * 4.0) % 19 == 0)
         for eye_cx in (305, 495):
@@ -341,34 +316,8 @@ class HdmiHudRenderer:
         draw.polygon([(370, 305), (430, 305), (400, 336)], fill=(255, 146, 36))
         draw.polygon([(376, 308 + beak_open), (424, 308 + beak_open), (400, 332 + beak_open)], fill=(224, 112, 20))
 
-        # Left vertical gauge: FOAM ANVIL DESCENT
-        draw.rectangle([26, 70, 86, 385], fill=(10, 14, 22), outline=(65, 80, 105), width=2)
-        fill_h = int((min(100.0, max(0.0, anvil_pct)) / 100.0) * 305)
-        bar_color = (255, 62, 62) if anvil_pct >= 75 else ((255, 190, 46) if anvil_pct >= 30 else (56, 225, 144))
-        if fill_h > 0:
-            draw.rectangle([30, 74, 82, 74 + fill_h], fill=bar_color)
-        danger_y = 74 + int(0.84 * 305)
-        draw.line([(24, danger_y), (88, danger_y)], fill=(255, 60, 60), width=2)
-        draw.text((22, 392), f"ANVIL {anvil_pct:4.0f}%", fill=(230, 236, 245), font=font)
-
-        # Right vertical panel: SAFETY INVARIANTS
-        draw.rectangle([650, 70, 778, 385], fill=(10, 14, 22), outline=(65, 80, 105), width=2)
-        draw.text((662, 82), "INVARIANTS", fill=accent, font=font)
-        checks = [
-            ("LIMIT SW", "OK" if not bool(mcu.get("limit_hit", False)) else "TRIP!", not bool(mcu.get("limit_hit", False))),
-            ("LDR BEAM", "OK" if int(mcu.get("ldr_raw", 700)) > int(state.get("danger_ldr", 210)) else "TRIP!", int(mcu.get("ldr_raw", 700)) > int(state.get("danger_ldr", 210))),
-            ("VIBRATE", "OK" if tilt_hits < int(state.get("danger_tilt", 4)) else "TRIP!", tilt_hits < int(state.get("danger_tilt", 4))),
-            ("THERMAL", "OK" if temp_c < 55.0 else "TRIP!", temp_c < 55.0),
-            ("CAGE CAM", "LIVE" if bool(vision.get("camera_live", False)) else "TWIN", True),
-        ]
-        y_cursor = 116
-        for label, status_txt, ok in checks:
-            c = ((66, 235, 148) if status_txt != "TWIN" else (110, 200, 255)) if ok else (255, 76, 76)
-            draw.ellipse([662, y_cursor + 2, 672, y_cursor + 12], fill=c)
-            draw.text((680, y_cursor), f"{label}: {status_txt}", fill=c, font=font)
-            y_cursor += 46
-
-        # Bottom speech subtitle ribbon
-        draw.rectangle([16, 422, self.WIDTH - 16, 468], fill=(8, 12, 20), outline=accent, width=2)
-        draw.text((28, 440), f'BARNABY: "{subtitle[:88]}"', fill=(245, 248, 255), font=font)
+        draw.text((400,376), subtitle, anchor="ma", fill="#F6F4EB", font=ImageFont.load_default(size=30))
+        draw.text((18,431), str(state.get("release_version","")), fill=accent, font=font)
+        draw.text((782,431), f"Travel  {anvil_pct:.1f}%", anchor="ra", fill=accent, font=font)
+        draw.rectangle((0,467,round(799*anvil_pct/100),479), fill=accent)
         return img

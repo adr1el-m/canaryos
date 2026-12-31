@@ -1,0 +1,7 @@
+*
+!canaryos/
+!canaryos/*.py
+!canaryos/*.html
+!entrypoint.sh
+!requirements.txt
+canaryos/__pycache__/

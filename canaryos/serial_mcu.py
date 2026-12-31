@@ -1,13 +1,4 @@
-"""Arduino UNO R3 USB-Serial driver + Physics Digital Twin fallback.
-
-Protocol (115200 baud, newline-delimited JSON):
-  UNO -> Pi 5:
-    {"t":"STATE","anvil_pct":0.0,"head_deg":90,"limit_hit":0,"tilt_hits":0,"ldr":680,"temp_c":26.3,"alarm":"GREEN","relay":0,"rfid":""}
-  Pi 5 -> UNO:
-    {"cmd":"SET","anvil_pct":35.0,"head_deg":110,"alarm":"AMBER","relay":0,"beep":1}
-    {"cmd":"HOME"}
-    {"cmd":"PING"}
-"""
+"""Protocol 2 serial driver. Simulation and physical operation are mutually exclusive."""
 
 from __future__ import annotations
 
@@ -32,6 +23,13 @@ logger = logging.getLogger("canaryos.mcu")
 @dataclass(slots=True)
 class MCUState:
     connected: bool = False
+    home: bool = False
+    armed: bool = False
+    fault: bool = False
+    steps: int = 0
+    stroke: int = 0
+    peak: int = 0
+    sample: int = 0
     simulated: bool = True
     port: str = "simulated://uno-r3"
     anvil_pct: float = 0.0          # 0.0 (safe top) .. 100.0 (impact!)
@@ -129,7 +127,7 @@ class SerialMCUManager:
         self,
         serial_port: str = "auto",
         baud: int = 115200,
-        simulate_mode: str = "auto",
+        simulate_mode: str = "true",
         rfid_registry: RFIDRegistry | None = None,
         on_rfid_event: Callable[[str, str], None] | None = None,
     ) -> None:
@@ -143,7 +141,7 @@ class SerialMCUManager:
         self._stop = threading.Event()
         self._serial = None
         self._thread: threading.Thread | None = None
-        self._state = MCUState()
+        self._state = MCUState(simulated=simulate_mode == "true", port=serial_port)
 
         # Simulation internal physics variables
         self._sim_last_tick = time.monotonic()
@@ -174,24 +172,19 @@ class SerialMCUManager:
         relay: bool | None = None,
         beep: int = 0,
     ) -> None:
-        payload: dict[str, object] = {"cmd": "SET"}
         with self._lock:
             if anvil_pct is not None:
                 clamped_pct = max(0.0, min(100.0, float(anvil_pct)))
                 self._state.target_anvil_pct = clamped_pct
-                payload["anvil_pct"] = round(clamped_pct, 1)
             if head_deg is not None:
                 clamped_deg = max(35, min(145, int(head_deg)))
                 self._state.head_deg = clamped_deg
-                payload["head_deg"] = clamped_deg
             if alarm is not None:
                 self._state.alarm = alarm
-                payload["alarm"] = alarm
             if relay is not None:
                 self._state.relay_on = bool(relay)
-                payload["relay"] = 1 if relay else 0
-            if beep:
-                payload["beep"] = int(beep)
+            payload = {"cmd": "SET", "pct": int(self._state.target_anvil_pct),
+                       "head": self._state.head_deg, "red": int(self._state.alarm == "RED")}
 
         self._write_json(payload)
 
@@ -228,43 +221,27 @@ class SerialMCUManager:
     # --- Internal serial & physics loop ---
 
     def _connect_if_available(self) -> None:
-        if self.simulate_mode == "true" or serial is None:
+        if self.simulate_mode == "true":
             with self._lock:
-                self._state.connected = True
-                self._state.simulated = True
-                self._state.port = "simulated://uno-r3"
+                self._state.connected = self._state.home = True
+                self._state.port = "simulation"
             return
-
         port = discover_serial_port(self.preferred_port)
-        if not port:
-            if self.simulate_mode == "false":
-                logger.warning("SERIAL_PORT not found and SIMULATE_HARDWARE=false")
-            with self._lock:
-                self._state.connected = self.simulate_mode != "false"
-                self._state.simulated = True
-                self._state.port = "simulated://uno-r3"
+        if not serial or not port:
+            logger.warning("No Uno connected. Motion disabled.")
             return
-
         try:
-            ser = serial.Serial(port=port, baudrate=self.baud, timeout=0.15)
-            # Arduino UNO resets on DTR open; allow bootloader to settle
-            time.sleep(1.6)
-            self._serial = ser
+            self._serial = serial.Serial(port=port, baudrate=self.baud, timeout=0.15, write_timeout=0.2)
             with self._lock:
-                self._state.connected = True
-                self._state.simulated = False
                 self._state.port = port
-            logger.info("Connected to Arduino UNO R3 on %s @ %d baud", port, self.baud)
         except Exception as exc:
-            logger.warning("Could not open serial %s (%s) — using Digital Twin", port, exc)
-            with self._lock:
-                self._state.connected = True
-                self._state.simulated = True
-                self._state.port = "simulated://uno-r3"
+            logger.warning("Cannot open %s: %s", port, exc)
 
     def _close_serial(self) -> None:
         ser = self._serial
         self._serial = None
+        with self._lock:
+            self._state.connected = self._state.armed = False
         if ser is not None:
             try:
                 ser.close()
@@ -279,7 +256,7 @@ class SerialMCUManager:
             line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
             ser.write(line)
         except Exception as exc:
-            logger.warning("Serial write error (%s) — falling back to reconnect/twin", exc)
+            logger.warning("Serial write error (%s) — motion disabled", exc)
             self._close_serial()
 
     def _handle_rfid(self, uid: str) -> None:
@@ -294,21 +271,15 @@ class SerialMCUManager:
                 logger.exception("Error in RFID callback: %s", exc)
 
     def _loop(self) -> None:
-        last_ping = 0.0
         while not self._stop.is_set():
-            now = time.monotonic()
-            if self._serial is not None:
-                if now - last_ping >= 1.0:
-                    self._write_json({"cmd": "PING"})
-                    last_ping = now
+            if self.simulate_mode == "true":
+                self._step_physics_twin(time.monotonic())
+                self._stop.wait(0.02)
+            elif self._serial is not None:
                 self._read_serial_lines()
             else:
-                if self.simulate_mode != "true" and int(now) % 5 == 0:
-                    port = discover_serial_port(self.preferred_port)
-                    if port:
-                        self._connect_if_available()
-                self._step_physics_twin(now)
-            time.sleep(0.05)
+                # Reopening a serial port can reset the Uno. Require explicit restart.
+                self._stop.wait(0.25)
 
     def _read_serial_lines(self) -> None:
         ser = self._serial
@@ -330,22 +301,32 @@ class SerialMCUManager:
         except json.JSONDecodeError:
             return
 
-        rfid_uid = str(msg.get("rfid", "")).strip()
-        with self._lock:
-            self._state.connected = True
-            self._state.simulated = False
-            self._state.anvil_pct = float(msg.get("anvil_pct", self._state.anvil_pct))
-            self._state.head_deg = int(msg.get("head_deg", self._state.head_deg))
-            self._state.limit_hit = bool(msg.get("limit_hit", 0))
-            self._state.tilt_hits = int(msg.get("tilt_hits", 0))
-            self._state.ldr_raw = int(msg.get("ldr", self._state.ldr_raw))
-            self._state.temp_c = float(msg.get("temp_c", self._state.temp_c))
-            self._state.alarm = str(msg.get("alarm", self._state.alarm))
-            self._state.relay_on = bool(msg.get("relay", self._state.relay_on))
-            self._state.last_update_ts = time.time()
+        self.accept_sample(msg)
 
-        if rfid_uid:
-            self._handle_rfid(rfid_uid)
+    def accept_sample(self, msg: dict) -> bool:
+        if not isinstance(msg, dict) or msg.get("t") != "STATE" or msg.get("protocol") != 2:
+            return False
+        fields = {"steps": 12000, "stroke": 12000, "peak": 12000, "head_deg": 180,
+                  "limit_hit": 1, "home": 1, "armed": 1, "fault": 1,
+                  "tilt_hits": 255, "ldr": 1023}
+        for k, bound in fields.items():
+            if type(msg.get(k)) is not int or not 0 <= msg[k] <= bound:
+                return False
+        if type(msg.get("temp_c")) not in (int, float) or not 0 <= msg["temp_c"] <= 501:
+            return False
+        if msg["stroke"] and msg["steps"] > msg["stroke"]:
+            return False
+        with self._lock:
+            s = self._state
+            s.connected, s.simulated = True, False
+            s.steps, s.stroke, s.peak = msg["steps"], msg["stroke"], msg["peak"]
+            s.anvil_pct = 100 * s.steps / s.stroke if s.stroke else 0
+            s.home, s.armed, s.fault = bool(msg["home"]), bool(msg["armed"]), bool(msg["fault"])
+            s.limit_hit, s.head_deg = bool(msg["limit_hit"]), msg["head_deg"]
+            s.ldr_raw, s.tilt_hits, s.temp_c = msg["ldr"], msg["tilt_hits"], msg["temp_c"]
+            s.last_update_ts = time.time()
+            s.sample += 1
+        return True
 
     def _step_physics_twin(self, now: float) -> None:
         dt = max(0.01, min(0.25, now - self._sim_last_tick))
@@ -363,20 +344,20 @@ class SerialMCUManager:
             if self._state.anvil_pct < 65.0:
                 self._state.ldr_raw = int(710 - self._state.anvil_pct * 2.5)
             else:
-                drop = (self._state.anvil_pct - 65.0) * 18.0
+                drop = (self._state.anvil_pct - 65.0) * 16.0
                 self._state.ldr_raw = max(85, int(545 - drop))
 
-            # Physical limit switch trips at >= 85% anvil descent (or manual injection)
-            self._state.limit_hit = self._sim_manual_limit or (self._state.anvil_pct >= 85.0)
+            # Physical limit switch trips at >= 87% anvil descent (or manual injection)
+            self._state.limit_hit = self._sim_manual_limit or (self._state.anvil_pct >= 87.0)
 
             # Perch ball-switch vibration rises during RED chaos oscillation, decays when safe
             if self._sim_manual_tilt_burst > 0:
                 self._state.tilt_hits = self._sim_manual_tilt_burst
                 self._sim_manual_tilt_burst = max(0, self._sim_manual_tilt_burst - 1)
-            elif self._state.alarm == "RED" and self._state.anvil_pct > 55.0:
-                self._state.tilt_hits = min(8, self._state.tilt_hits + 1)
             else:
                 self._state.tilt_hits = max(0, self._state.tilt_hits - 1)
 
             self._state.temp_c = round(26.4 + 0.4 * math.sin(now * 0.5), 1)
+            self._state.home = self._state.anvil_pct == 0
+            self._state.sample += 1
             self._state.last_update_ts = time.time()

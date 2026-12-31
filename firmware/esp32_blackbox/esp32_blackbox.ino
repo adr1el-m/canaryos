@@ -1,13 +1,4 @@
-/*
- * CanaryOS — ESP32 Wireless Black-Box Flight Recorder & Remote Chaos Trigger
- *
- * Zero extra wiring required! Uses the standard ESP32 DevKit's built-in hardware:
- *   - Built-in Blue LED (GPIO 2): Solid during healthy prod, rapid strobe during rollback!
- *   - Built-in BOOT Button (GPIO 0): Press to trigger a live Chaos & Rollback Drill remotely!
- *   - Built-in Wi-Fi HTTP Server (port 80): Live Independent Coroner Timeline proving exact
- *     AdmiralOS crash-to-rollback recovery milliseconds even while Pi 5 containers restart.
- */
-
+// Optional ESP32 availability monitor. The button requests a simulated drill only.
 #include <WiFi.h>
 #include <WebServer.h>
 #include <HTTPClient.h>
@@ -27,7 +18,7 @@ bool canaryHealthy         = false;
 bool inOutage              = false;
 unsigned long outageStart  = 0;
 float lastRecoverySeconds  = 0.0f;
-int totalRollbacksObserved = 0;
+int totalRecoveries = 0;
 String lastReleaseSeen     = "unknown";
 String eventLogHtml        = "";
 
@@ -45,7 +36,7 @@ void triggerRemoteChaosDrill() {
   http.begin(String(CANARY_BASE) + "/api/drill/start");
   int code = http.POST("");
   http.end();
-  prependEvent("REMOTE_DRILL_TRIGGERED", "Sent POST /api/drill/start (HTTP " + String(code) + ")");
+  prependEvent("DRILL_REQUEST", "Sent POST /api/drill/start (HTTP " + String(code) + ")");
 }
 
 void pollCanaryHealth() {
@@ -59,7 +50,7 @@ void pollCanaryHealth() {
   bool healthyNow = (code == 200);
   int verIdx = body.indexOf("\"release_version\":\"");
   if (verIdx >= 0) {
-    int start = verIdx + 19;
+    int start = verIdx + strlen("\"release_version\":\"");
     int end = body.indexOf('"', start);
     if (end > start) lastReleaseSeen = body.substring(start, end);
   }
@@ -67,13 +58,13 @@ void pollCanaryHealth() {
   if (!healthyNow && !inOutage) {
     inOutage = true;
     outageStart = millis();
-    prependEvent("PROBATION_FAILURE_OBSERVED", "HTTP " + String(code) + " on " + lastReleaseSeen);
+    prependEvent("SERVICE_UNAVAILABLE", "HTTP " + String(code) + " on " + lastReleaseSeen);
   } else if (healthyNow && inOutage) {
     inOutage = false;
     lastRecoverySeconds = (millis() - outageStart) / 1000.0f;
-    totalRollbacksObserved++;
+    totalRecoveries++;
     prependEvent(
-      "ADMIRAL_ROLLBACK_VERIFIED",
+      "SERVICE_RECOVERED",
       "Recovered to " + lastReleaseSeen + " in " + String(lastRecoverySeconds, 2) + "s"
     );
   }
@@ -83,18 +74,18 @@ void pollCanaryHealth() {
 void handleRoot() {
   String html = "<!DOCTYPE html><html><head><meta charset='utf-8'/>"
                 "<meta http-equiv='refresh' content='1'/>"
-                "<title>ESP32 Black-Box Coroner</title>"
+                "<title>ESP32 Availability</title>"
                 "<style>body{background:#0b101b;color:#e2e8f0;font-family:sans-serif;padding:20px;}"
                 ".ok{color:#34d399;}.bad{color:#f87171;}li{margin-bottom:6px;}</style></head><body>"
-                "<h2>ESP32 Independent Fleet Black-Box Flight Recorder</h2>"
+                "<h2>CanaryOS availability monitor</h2>"
                 "<p>Target: <code>" + String(CANARY_BASE) + "</code> | Status: <strong class='" +
-                String(canaryHealthy ? "ok'>HEALTHY" : "bad'>PROBATION / ROLLING BACK") + "</strong></p>"
+                String(canaryHealthy ? "ok'>HEALTHY" : "bad'>UNAVAILABLE") + "</strong></p>"
                 "<p>Active Release: <strong>" + lastReleaseSeen + "</strong> | "
-                "Rollbacks Witnessed: <strong>" + String(totalRollbacksObserved) + "</strong> | "
+                "Recoveries observed: <strong>" + String(totalRecoveries) + "</strong> | "
                 "Last Recovery Time: <strong>" + String(lastRecoverySeconds, 2) + "s</strong></p>"
                 "<form method='POST' action='/drill'><button style='padding:10px 14px;font-weight:bold;'>"
-                "Trigger Remote Chaos Drill</button></form>"
-                "<h3>Forensic Timeline</h3><ul>" + eventLogHtml + "</ul></body></html>";
+                "Request simulation</button></form>"
+                "<h3>Observations</h3><ul>" + eventLogHtml + "</ul></body></html>";
   server.send(200, "text/html", html);
 }
 

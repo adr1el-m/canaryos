@@ -37,18 +37,18 @@ class Settings:
     release_version: str = "1.0.0-safe"
     release_channel: str = "safe"  # "safe" or "cursed_yolo"
     commit_author: str = "adr1el-m"
-    commit_sha: str = "7f4e2a1"
-    commit_message: str = "feat: stable canary supervisor with physical safety invariants"
+    commit_sha: str = "local"
+    commit_message: str = "Baseline"
     repo_url: str = "https://github.com/adr1el-m/canaryos"
 
     # Hardware interfaces ("auto", "true", "false" or explicit device path)
-    simulate_hardware: str = "auto"
+    simulate_hardware: str = "true"
     serial_port: str = "auto"
     serial_baud: int = 115200
     camera_device: str = "/dev/video0"
     audio_device: str = "auto"
     hdmi_hud_enabled: str = "auto"
-    printer_enabled: str = "auto"
+    printer_enabled: str = "false"
     printer_queue_name: str = "Epson_L3110"
 
     # Witness node target (when NODE_ROLE=witness)
@@ -60,8 +60,15 @@ class Settings:
     danger_tilt_hits: int = 4        # Ball-switch vibration pulses in rolling window
     max_temp_c: float = 55.0
 
-    # Fast-exit toggle during probation failures so Admiral rolls back within ~15-20s for live demos
+    # Exit only after allowing the platform to observe the sustained fault.
     exit_on_safety_trip: bool = True
+
+    def __post_init__(self) -> None:
+        if self.simulate_hardware not in {"true", "false"}:
+            raise ValueError("Set SIMULATE_HARDWARE explicitly to true or false")
+        if not (1 <= self.danger_anvil_pct <= 84 and 0 <= self.danger_ldr_threshold < 1023
+                and 1 <= self.danger_tilt_hits <= 100 and 10 <= self.max_temp_c <= 60):
+            raise ValueError("Invalid trip thresholds")
 
     @property
     def is_cursed_release(self) -> bool:
@@ -108,19 +115,19 @@ class Settings:
             release_version=os.getenv("RELEASE_VERSION", "1.0.0-safe"),
             release_channel=os.getenv("RELEASE_CHANNEL", "safe"),
             commit_author=os.getenv("COMMIT_AUTHOR", "adr1el-m"),
-            commit_sha=os.getenv("COMMIT_SHA", "7f4e2a1"),
+            commit_sha=os.getenv("COMMIT_SHA", "local"),
             commit_message=os.getenv(
                 "COMMIT_MESSAGE",
-                "feat: stable canary supervisor with physical safety invariants",
+                "Baseline",
             ),
             repo_url=os.getenv("REPO_URL", "https://github.com/adr1el-m/canaryos"),
-            simulate_hardware=os.getenv("SIMULATE_HARDWARE", "auto").strip().lower(),
+            simulate_hardware=os.getenv("SIMULATE_HARDWARE", "true").strip().lower(),
             serial_port=os.getenv("SERIAL_PORT", "auto").strip(),
             serial_baud=_env_int("SERIAL_BAUD", 115200),
             camera_device=os.getenv("CAMERA_DEVICE", "/dev/video0").strip(),
             audio_device=os.getenv("AUDIO_DEVICE", "auto").strip(),
             hdmi_hud_enabled=os.getenv("HDMI_HUD_ENABLED", "auto").strip().lower(),
-            printer_enabled=os.getenv("PRINTER_ENABLED", "auto").strip().lower(),
+            printer_enabled=os.getenv("PRINTER_ENABLED", "false").strip().lower(),
             printer_queue_name=os.getenv("PRINTER_QUEUE_NAME", "Epson_L3110").strip(),
             target_canary_url=os.getenv("TARGET_CANARY_URL", "http://127.0.0.1:8080").strip(),
             danger_anvil_pct=_env_float("DANGER_ANVIL_PCT", 84.0),

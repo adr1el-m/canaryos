@@ -1,0 +1,1 @@
+These are early concept illustrations, kept for design history only. The old wiring diagram is incompatible with protocol 2. Use [the current pin table](../bench.md) for assembly. These images are not hardware evidence.

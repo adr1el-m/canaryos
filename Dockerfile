@@ -6,8 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    TMPDIR=/data/tmp
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
 # System packages for:
 # - ALSA HDMI audio (alsa-utils) + offline fallback TTS (espeak-ng)
@@ -52,6 +51,10 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install -r /app/requirements.txt
 
+ARG REVISION=local
+ENV COMMIT_SHA=$REVISION
+LABEL org.opencontainers.image.source="https://github.com/adr1el-m/canaryos" \
+      org.opencontainers.image.revision=$REVISION
 COPY canaryos /app/canaryos
 COPY entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh

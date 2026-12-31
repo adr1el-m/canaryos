@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Barnaby · CanaryOS</title>
+<style>
+:root{--ink:#1d2724;--paper:#f6f4eb;--yellow:#ffcf36;--line:#b9bcb0;--red:#ad331d;--green:#216343}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.4 'Helvetica Neue',Arial,sans-serif}
+main{width:min(1120px,92%);margin:auto;padding-bottom:32px}
+header,.row,footer,.caption{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{height:82px;border-bottom:2px solid}
+header strong{font-size:24px;letter-spacing:-1px;display:flex;gap:10px;align-items:center}
+header svg{width:34px}
+code,time,.caption,footer,.tag,td{font:14px/1.4 'SFMono-Regular',Consolas,monospace;font-variant-numeric:tabular-nums}
+.tag{display:flex;align-items:center;gap:9px}
+.tag:before{content:"";width:10px;height:10px;background:var(--yellow);border:1.5px solid;border-radius:50%}
+.live:before{background:#50b379}
+section{display:grid;grid-template-columns:1.3fr 1fr;align-items:center;gap:5%;padding:36px 0}
+figure,h1,p{margin:0}
+figure{border:2px solid var(--ink);background:#e9e7db}
+figure>svg,figure img{width:100%;display:block;aspect-ratio:640/470;object-fit:contain}
+.caption{border-top:2px solid var(--ink);padding:12px 16px;background:var(--yellow)}
+#load{transition:transform .18s linear}
+h1{font-size:clamp(48px,6vw,80px);letter-spacing:-.06em;line-height:1;margin:12px 0}
+#quote{font:italic 24px/1.3 Georgia,serif;margin-bottom:24px}
+#phase{font-size:18px;font-weight:bold;color:var(--green)}
+.danger #phase,.danger #reason{color:var(--red)}
+#reason{overflow-wrap:anywhere;font:14px/1.35 monospace}
+#reason:not(:empty){margin:12px 0}
+meter{display:block;width:100%;height:12px;appearance:none;background:#d5d6ca;border:0;margin:9px 0 17px}
+meter::-webkit-meter-bar{background:#d5d6ca;border:none;border-radius:0}
+meter::-webkit-meter-optimum-value{background:var(--ink)}
+.danger meter::-webkit-meter-optimum-value{background:var(--red)}
+button,a{color:inherit}
+button{background:var(--ink);color:white;border:2px solid var(--ink);padding:15px 20px;font-family:inherit;font-weight:600;font-size:17px;cursor:pointer;width:100%;margin:8px 0}
+button:hover:enabled{background:var(--yellow);color:var(--ink)}
+button:disabled{opacity:.62;cursor:default}
+small{display:block;font-size:14px;color:#545f57}
+table{width:100%;border-collapse:collapse}
+td,th{border-bottom:1px solid var(--line);text-align:left;padding:11px 0}
+td{text-align:right}
+th{font-weight:400}
+aside{border-top:2px solid;display:grid;grid-template-columns:1fr 1fr;gap:5%;padding:22px 0}
+h2{margin:0 0 10px;letter-spacing:-.04em;font-size:23px}
+#summary{white-space:pre-line;margin:14px 0;overflow-wrap:anywhere}
+a{text-decoration-thickness:1px;text-underline-offset:4px}
+footer{border-top:1px solid;margin-top:12px;padding:16px 0;flex-wrap:wrap}
+[hidden]{display:none!important}
+@media(max-width:730px){section,aside{grid-template-columns:1fr;gap:24px}section{padding:20px 0}header{height:64px}header strong{font-size:21px}.caption,.tag,footer{font-size:12px}#quote{margin-bottom:14px}h1{font-size:52px}}
+@media(prefers-reduced-motion:reduce){#load{transition:none}}
+</style>
+</head>
+<body>
+<main>
+<header><strong><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="18" fill="#ffcf36" stroke="currentColor" stroke-width="3"/><path d="M4 19H36M20 2V13" stroke="currentColor" stroke-width="3"/><circle cx="14" cy="25" r="2.5"/><circle cx="26" cy="25" r="2.5"/><path d="M16 29H24L20 34Z"/></svg>CanaryOS</strong><span class="tag" id="source">Connecting</span></header>
+<section>
+<figure>
+<svg id="drawing" role="img" aria-label="Barnaby on his perch below the suspended foam anvil" viewBox="0 0 640 470" fill="none" stroke="#1d2724" stroke-width="4" stroke-linejoin="round" stroke-linecap="round">
+<defs><pattern id="paper" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r=".95" fill="#c7c7b9" stroke="none"/></pattern>
+<pattern id="stripes" width="23" height="20" patternUnits="userSpaceOnUse"><path d="M-6 20L9 0M17 20L32 0" stroke-width="9"/></pattern></defs>
+<path d="M0 0H640V470H0Z" fill="url(#paper)" stroke="none"/>
+<g stroke-width="2"><path d="M87 423V118Q87 38 167 38H473Q553 38 553 118V423" stroke-width="5"/>
+<path d="M100 423V118Q100 51 167 51H473Q540 51 540 118V423"/>
+<path d="M160 51V421M221 51V421M419 51V421M480 51V421" stroke="#c5c5b7"/>
+<path d="M32 128h20m-10 24h10m-10 24h10m-10 24h10m-10 24h10m-20 24h20" stroke-width="3"/>
+<path id="needle" d="M61 121l12 7-12 7Z" fill="#b13d22" stroke="none"/>
+<path id="tripline" stroke="#aa4933" stroke-dasharray="5 7" d="M105 230H535"/></g>
+<rect x="283" y="22" width="74" height="45" rx="6" fill="#f6f4eb"/>
+<circle cx="320" cy="44" r="14" fill="#ffcf36"/>
+<path d="M320 39v10m-5-5h10" stroke-width="3"/>
+<svg x="105" y="65" width="430" height="245" overflow="hidden">
+<g id="load"><path d="M215 -130V17" stroke-width="5"/>
+<path fill="#38413c" d="M105 14H320V36H286Q253 38 257 51L280 62H151L173 49Q175 42 158 41Q121 40 105 14Z"/>
+<path d="M111 18H316" stroke="#81887e" stroke-width="2"/>
+<text x="217" y="35" text-anchor="middle" font-family="monospace" font-size="16" letter-spacing="2" fill="#fff" stroke="none">TECH DEBT</text>
+</g></svg>
+<path d="M90 392H550V406H90Z" fill="#ba7949"/>
+<path d="M271 357L190 347L242 382L283 373" fill="#e5a615"/>
+<path d="M303 368v26m-13 3q13-12 25 0m29-29v26m-12 3q12-12 25 0" stroke-width="6"/>
+<path d="M245 312Q240 259 297 246Q373 224 390 298Q408 378 320 379Q248 383 245 312Z" fill="#ffcf36" stroke-width="5"/>
+<path d="M293 344Q307 326 337 328Q373 330 376 359Q345 389 293 370" fill="#ffe998" stroke="none"/>
+<path d="M252 303Q278 287 288 315Q291 348 239 355Q224 331 252 303Z" fill="#efaa16"/>
+<g fill="#fffdf5"><ellipse cx="311" cy="297" rx="20" ry="24"/><ellipse cx="360" cy="297" rx="20" ry="24"/></g>
+<g id="eyes" fill="#1d2724"><circle cx="315" cy="298" r="6"/><circle cx="364" cy="298" r="6"/></g>
+<path d="M320 315L336 308L352 315L336 330Z" fill="#ed7826"/>
+<path d="M246 270Q248 220 311 219Q374 218 380 270Z" fill="#ffb618"/>
+<path d="M302 258v-37q0-9 10-9h9q9 0 9 9v37" fill="#ffcf36"/>
+<rect x="235" y="258" width="162" height="15" rx="7" fill="#ffcf36"/>
+<rect x="65" y="421" width="510" height="24" rx="4" fill="#ffcf36"/>
+<path d="M72 433H568" stroke="url(#stripes)" stroke-width="16" stroke-linecap="butt"/>
+</svg>
+<img id="cam" hidden alt="Live view from the cage">
+<figcaption class="caption"><span id="feed">Travel model</span><span id="version"></span></figcaption>
+</figure>
+<div>
+<div class="row"><span id="phase" role="status">Connecting</span><code id="health"></code></div>
+<h1>Barnaby</h1><p id="quote">The deployment canary</p>
+<div class="row"><b>Winch travel</b><code id="value">—</code></div>
+<meter id="travel" aria-label="Winch travel" min="0" max="100" value="0"></meter>
+<div class="row"><span id="home">Checking home</span><span id="threshold"></span></div>
+<p id="reason"></p>
+<button disabled id="action">Connecting</button>
+<small id="help"></small>
+</div></section>
+<aside>
+<div><h2>Bench readings</h2><table><tbody>
+<tr><th>Lower switch</th><td id="limit"></td></tr>
+<tr><th>Light sensor</th><td id="ldr"></td></tr>
+<tr><th>Perch movement</th><td id="tilt"></td></tr>
+<tr><th>Temperature</th><td id="temp"></td></tr>
+<tr><th>Motor steps</th><td id="steps"></td></tr>
+</tbody></table></div>
+<div><h2>Incident report</h2><p id="summary">No recovery recorded this session.</p>
+<div id="links" hidden><a href="/api/postmortems/latest.pdf" target="_blank">View certificate ↗</a> &nbsp; <a href="/api/postmortems/latest.json">Read data</a></div>
+</div></aside>
+<footer><span id="revision"></span><a href="/api/hud.jpg">Display frame</a><a href="https://github.com/adr1el-m/canaryos">Build notes ↗</a></footer>
+</main>
+<script>
+const el=id=>document.getElementById(id), write=(id,text)=>el(id).textContent=text
+const modes={HEALTHY:'On duty',WAITING:'Check the rig',CHAOS_DRILL:'Drill in progress',PROBATION_CHAOS:'Fault configuration',RETURNING:'Returning home',RECOVERED:'Back on duty',SAFETY_TRIPPED:'Fault latched',FAULT:'Check controller'}
+const button=el('action')
+let busy=false
+function render(s){
+ const m=s.mcu,sim=m.simulated,p=m.anvil_pct,active=s.mode==='CHAOS_DRILL',cam=s.vision.camera_live
+ const offline=!sim&&(!m.connected||s.trip_reason.includes('UNO_OFFLINE'))
+ document.body.classList.toggle('danger',s.http_health_code!==200)
+ el('source').classList.toggle('live',!sim&&!offline)
+ write('source',sim?'Simulation':offline?'Uno offline':'Physical rig')
+ write('phase',modes[s.mode]||s.mode)
+ write('health','HTTP '+s.http_health_code)
+ write('version',s.release_version)
+ write('revision','Revision '+s.commit_sha.slice(0,12))
+ write('quote','“'+s.subtitle+'”')
+ write('reason',s.trip_reason.replaceAll('_',' ').toLowerCase())
+ write('home',offline?'No feedback':m.home&&!m.steps?'At home':'Away from home')
+ write('threshold','Trip at '+s.danger_anvil_pct+'%')
+ write('value',offline?'—':p.toFixed(1)+'%')
+ el('travel').value=p
+ el('load').style.transform='translateY('+p*1.0+'px)'
+ el('needle').setAttribute('transform','translate(0 '+p+')')
+ el('tripline').setAttribute('transform','translate(0 '+(s.danger_anvil_pct-103)+')')
+ el('eyes').setAttribute('transform',p>5?'translate(-4 -9)':'translate(0 0)')
+ el('cam').hidden=!cam
+ if(cam&&!el('cam').hasAttribute('src'))el('cam').src='/api/camera.mjpg'
+ el('drawing').style.display=cam?'none':'block'
+ write('feed',cam?'USB camera':sim?'Travel model':'Schematic · camera off')
+ const readings={limit:m.limit_hit?'Tripped':'Clear',ldr:m.ldr_raw+' / 1023',tilt:m.tilt_hits+' hits',temp:m.temp_c.toFixed(1)+' °C',steps:sim?'Simulated':m.steps+' / '+m.stroke}
+ for(const [id,v] of Object.entries(readings))write(id,offline?'—':v)
+ button.hidden=!sim||s.release_channel!=='safe'
+ button.disabled=busy||(!active&&(s.http_health_code!==200||s.report_busy))
+ button.dataset.action=active?'reset':'start'
+ button.textContent=active?'Stop and return':s.report_busy?'Preparing report…':s.mode==='RETURNING'?'Returning home…':'Run a drill'
+ write('help',!sim?'Use the physical hold button. Release it to retract.':button.hidden?'Check Admiral workload status for rollback evidence.':'This local rehearsal moves a virtual winch. No deployment is sent.')
+ const r=s.last_postmortem
+ el('links').hidden=!s.has_postmortem_pdf
+ if(r)write('summary',r.source+' · '+(r.simulated?'simulation':'physical rig')+' · '+r.timestamp_utc+'\n'+r.trip_reason.replaceAll('_',' ').toLowerCase()+' at '+r.anvil_pct+'%. Home confirmed after '+r.recovery_s+' s. '+({preparing:'Preparing report…',failed:'Report failed.',queued:'Sent to print queue.',cups_error:'Check printer.'}[r.print_status]||''))
+}
+async function request(url,method='GET'){
+ const r=await fetch(url,{method,cache:'no-store',signal:AbortSignal.timeout(2500)})
+ if(!r.ok)throw Error('HTTP '+r.status)
+ return r.json()
+}
+button.onclick=async()=>{
+ busy=button.disabled=true
+ try{await request('/api/drill/'+button.dataset.action,'POST')}catch(e){write('help','Command failed. Check controller status.')}finally{busy=false}
+}
+async function poll(){
+ try{render(await request('/api/status'))}
+ catch(e){button.disabled=true;write('phase','Disconnected');write('source','Last known values');el('source').classList.remove('live');write('health','Offline');document.body.classList.add('danger')}
+ setTimeout(poll,210)
+}
+poll()
+</script>
+</body></html>

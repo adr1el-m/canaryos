@@ -17,6 +17,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test simulation and recovery
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pytest -q
       - name: Set up QEMU for ARM64
         uses: docker/setup-qemu-action@v3
 
@@ -36,6 +43,7 @@ jobs:
           context: .
           platforms: linux/arm64,linux/amd64
           push: true
+          build-args: REVISION=${{ github.sha }}
           tags: |
             ghcr.io/adr1el-m/canaryos:latest
             ghcr.io/adr1el-m/canaryos:${{ github.sha }}

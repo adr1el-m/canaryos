@@ -12,7 +12,7 @@ mkdir -p \
 export TMPDIR="${DATA_DIR}/tmp"
 
 # Start CUPS in background if available and auto-register Epson L3110 USB printer
-if command -v cupsd >/dev/null 2>&1; then
+if [ "${PRINTER_ENABLED:-false}" = true ] && command -v cupsd >/dev/null 2>&1; then
   cupsd || true
   (
     sleep 2
@@ -21,9 +21,10 @@ if command -v cupsd >/dev/null 2>&1; then
       if [ -n "${USB_URI}" ]; then
         PPD_MODEL="$(lpinfo -m 2>/dev/null | awk 'tolower($0) ~ /l3110.*escpr/ {print $1; exit}' || true)"
         if [ -z "${PPD_MODEL}" ]; then
-          PPD_MODEL="everywhere"
+          echo "No L3110 ESC/P-R driver. Saving PDFs only." >&2
+          exit 0
         fi
-        lpadmin -p "${PRINTER_QUEUE_NAME:-Epson_L3110}" -E -v "${USB_URI}" -m "${PPD_MODEL}" || true
+        lpadmin -p "${PRINTER_QUEUE_NAME:-Epson_L3110}" -E -v "${USB_URI}" -m "${PPD_MODEL}" || exit 1
         lpoptions -d "${PRINTER_QUEUE_NAME:-Epson_L3110}" || true
         echo "[entrypoint] Auto-registered Epson USB printer: ${USB_URI} (${PPD_MODEL})"
       fi

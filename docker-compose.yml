@@ -1,6 +1,3 @@
-# CanaryOS v1.0.0-safe — Known-Good Production Release
-# Deploy via Dashboard ("Import docker-compose.yml") or CLI:
-#   admrl local apply <device> --compose docker-compose.yml
 services:
   canaryos:
     image: ghcr.io/adr1el-m/canaryos:latest
@@ -14,16 +11,14 @@ services:
       TMPDIR: "/data/tmp"
       RELEASE_VERSION: "1.0.0-safe"
       RELEASE_CHANNEL: "safe"
-      COMMIT_AUTHOR: "adr1el-m"
-      COMMIT_SHA: "7f4e2a1"
-      COMMIT_MESSAGE: "feat: stable canary supervisor with physical safety invariants"
+      COMMIT_MESSAGE: "Baseline"
       REPO_URL: "https://github.com/adr1el-m/canaryos"
-      SIMULATE_HARDWARE: "auto"
+      SIMULATE_HARDWARE: "true"
       SERIAL_PORT: "auto"
       CAMERA_DEVICE: "/dev/video0"
       AUDIO_DEVICE: "auto"
       HDMI_HUD_ENABLED: "auto"
-      PRINTER_ENABLED: "auto"
+      PRINTER_ENABLED: "false"
       PRINTER_QUEUE_NAME: "Epson_L3110"
     volumes:
       - canary-data:/data
@@ -31,8 +26,8 @@ services:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
       interval: 5s
       timeout: 3s
-      retries: 1
-      start_period: 8s
+      retries: 2
+      start_period: 10s
 
 volumes:
   canary-data:

@@ -1,18 +1,4 @@
-"""CanaryOS FastAPI Supervisor, Physical Safety HEALTHCHECK, & EdgeWire Web Cockpit.
-
-Supports two node roles:
-  1. `NODE_ROLE=canary` (default, runs on Raspberry Pi 5 `barnaby-prime`):
-     - Supervises Arduino UNO R3 cage actuators & physical safety invariants
-     - Monitors Barnaby's cage via a face-free USB V4L2 Black-Box Crash-Cam (with privacy face-blur shield)
-     - Drives 7-inch HDMI KMS/DRM animated HUD + ALSA HDMI neural TTS voice
-     - Returns HTTP 503 on `GET /healthz` when physical safety invariants trip, triggering
-       AdmiralOS automatic rollback
-     - Recovers forensic evidence across the rollback boundary via persistent `/data` volume
-       and prints a full-color A4 Cage Crash-Cam Postmortem Certificate on the Epson L3110!
-  2. `NODE_ROLE=witness` (optional 2nd AdmiralOS device `blackbox-coroner`):
-     - Independently polls `barnaby-prime` across crashes and logs exact rollback downtime.
-"""
-
+"""CanaryOS. The control loop owns motion and recovery. HTTP reads are passive."""
 from __future__ import annotations
 
 import asyncio
@@ -82,222 +68,223 @@ class CanarySupervisor:
         self.trip_ts: float = 0.0
         self.drill_active: bool = False
         self.last_postmortem: dict | None = None
-        self._incident_recorded_this_cycle: bool = False
+        self.report_task = None
         self._stop = False
         self._task: asyncio.Task | None = None
 
     def start_hardware(self) -> None:
+        self.pending = None
+        self.record_error = ""
+        self.home_samples = 0
+        self.last_sample = -1
+        self.started = 0.0
+        self.armed_before = False
+        self.can_start = False
         self.mcu.start()
         self.vision.start()
-
-        if self.settings.is_cursed_release:
-            self.voice.say(
-                f"Warning! Probation deploy {self.settings.release_version} by {self.settings.commit_author}. "
-                f"Commit says: {self.settings.commit_message}. Lowering the Foam Anvil of Consequences!"
-            )
+        path = self.settings.pending_rollback_file
+        if path.exists():
+            try:
+                incident = json.loads(path.read_text())
+                if (incident["simulated"] != self.mcu.snapshot().simulated
+                        or not incident.get("incident_id") or "trip_epoch" not in incident):
+                    raise ValueError("Incompatible incident. Check the data volume.")
+                self.pending = incident
+                self.trip_reason = incident["trip_reason"]
+                self.trip_ts = time.monotonic()
+                self.safety_tripped = True
+                self.mode = "SAFETY_TRIPPED" if self.settings.is_cursed_release else "RETURNING"
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                self.record_error = f"Check pending incident: {exc}"
         else:
-            # Safe release booted — check if AdmiralOS just rolled us back from a cursed build!
-            self.mcu.home()
-            if not self._recover_pending_rollback_if_present():
-                self.voice.say("Canary O S version 1 point 0 safe online. All physical invariants green.")
-
+            self.mode = "HEALTHY" if self.mcu.snapshot().simulated else "WAITING"
+            self.voice.say("I'm on the clock.")
+        self.mcu.home()
+        self.tick()
         self.hud.start()
 
     def stop_hardware(self) -> None:
         self._stop = True
+        self.mcu.home()
         self.hud.stop()
         self.vision.stop()
         self.mcu.stop()
         self.voice.stop()
 
-    def evaluate_safety_invariants(self) -> list[str]:
-        s = self.mcu.snapshot()
-        violations: list[str] = []
+    def evaluate_safety_invariants(self, s=None) -> list[str]:
+        s = s or self.mcu.snapshot()
+        if not s.simulated:
+            if not s.connected or time.time() - s.last_update_ts > 0.65:
+                return ["UNO_OFFLINE"]
+            if s.fault:
+                return ["WINCH_FAULT"]
+            if not s.stroke:
+                return ["BENCH_MODE"]
+        violations = []
         if s.limit_hit:
             violations.append("HARD_HAT_LIMIT_SWITCH_HIT")
         if s.anvil_pct >= self.settings.danger_anvil_pct:
-            violations.append(f"ANVIL_CLEARANCE_CRITICAL({s.anvil_pct:.1f}%)")
+            violations.append("ANVIL_CLEARANCE_CRITICAL")
         if s.ldr_raw <= self.settings.danger_ldr_threshold:
-            violations.append(f"ANVIL_OPTICAL_BEAM_BROKEN(ldr={s.ldr_raw})")
+            violations.append("BEAM_BLOCKED")
         if s.tilt_hits >= self.settings.danger_tilt_hits:
-            violations.append(f"PERCH_VIOLENT_THRASH(hits={s.tilt_hits})")
-        if s.temp_c >= self.settings.max_temp_c:
-            violations.append(f"CAGE_OVERHEAT({s.temp_c:.1f}C)")
+            violations.append("PERCH_VIBRATION")
+        if s.temp_c >= self.settings.max_temp_c or s.temp_c < 5:
+            violations.append("TEMPERATURE_OUT_OF_RANGE")
         return violations
 
     async def run_loop(self) -> None:
         while not self._stop:
-            now = time.time()
-            mcu_now = self.mcu.snapshot()
-            self.vision.set_anvil_hint(mcu_now.anvil_pct)
-            vis = self.vision.snapshot()
+            try:
+                self.tick()
+            except Exception:
+                logger.exception("Supervisor stopped")
+                self.record_error = "Controller error. Inspect the logs."
+                self.mcu.home()
+                return
+            await asyncio.sleep(0.04)
 
-            if self.settings.is_cursed_release or self.drill_active:
-                # Cursed probation behavior: shiver Barnaby's head & lower foam anvil!
-                shiver = int(18 * math.sin(now * 16.0))
-                pan = max(35, min(145, vis.recommended_servo_deg + shiver))
-                self.mcu.command(
-                    anvil_pct=92.0,
-                    head_deg=pan,
-                    alarm="RED",
-                    relay=(int(now * 4) % 2 == 0),
-                    beep=1 if int(now * 2) % 3 == 0 else 0,
-                )
-            elif not self.safety_tripped:
-                # Healthy mode: curious canary cage scan, keep anvil retracted at 0%
-                self.mcu.command(
-                    anvil_pct=0.0,
-                    head_deg=vis.recommended_servo_deg,
-                    alarm="GREEN",
-                    relay=False,
-                )
+    def tick(self) -> None:
+        s = self.mcu.snapshot()
+        self.vision.set_anvil_hint(s.anvil_pct)
+        violations = self.evaluate_safety_invariants(s)
+        at_home = s.home and s.steps == 0 and s.anvil_pct == 0 and not violations
+        pressed = s.armed and not self.armed_before
+        self.armed_before = s.armed
+        now = time.monotonic()
+        if self.record_error:
+            self.mode = "FAULT"
+            return
+        if self.safety_tripped:
+            if self.settings.is_cursed_release:
+                # Preserve the first event across retries. Never run the motor twice.
+                if (self.settings.exit_on_safety_trip and now - self.trip_ts >= 20
+                        and (at_home or now - self.trip_ts >= 45)):
+                    os._exit(42)
+                return
+            if not at_home:
+                self.home_samples = 0
+            elif s.sample != self.last_sample:
+                self.last_sample = s.sample
+                self.home_samples += 1
+            if self.home_samples >= 3 and not s.armed:
+                self._finish_recovery()
+            return
 
-            violations = self.evaluate_safety_invariants()
-            if violations and not self.safety_tripped:
-                self._handle_safety_trip("+".join(violations))
+        if self.started:
+            if not s.simulated and not s.armed:
+                violations.append("BUTTON_RELEASED")
+            if now - self.started > 45:
+                violations.append("TRAVEL_TIMEOUT")
+            if violations:
+                self._handle_safety_trip(" + ".join(violations), s)
+                return
+            self.mcu.command(anvil_pct=92, head_deg=int(90 + 12 * math.sin(now * 12)), alarm="RED")
+            return
 
-            # If this was an interactive Blue-RFID / Web Chaos Drill on v1.0.0-safe,
-            # auto-execute the rescue + Epson L3110 postmortem print after 2.2s of red alert!
-            if self.drill_active and self.safety_tripped and (now - self.trip_ts >= 2.2):
-                self.drill_active = False
-                self._recover_from_drill()
+        if not at_home:
+            self.mode = "WAITING"
+            self.can_start = False
+            return
+        if self.mode == "WAITING":
+            self.mode = "HEALTHY"
+        if not s.armed:
+            self.can_start = True
+        if not self.printing and ((s.simulated and self.settings.is_cursed_release) or (pressed and self.can_start)):
+            self._begin()
+        else:
+            self.mcu.command(anvil_pct=0, head_deg=self.vision.snapshot().recommended_servo_deg,
+                             alarm="GREEN")
 
-            # If this is a TRUE cursed release (`docker-compose.cursed.yml`), exit non-zero
-            # after holding HTTP 503 briefly so AdmiralOS counts 3 rapid probation failures
-            # (~15s total) and executes automatic OS-level rollback to v1.0.0-safe!
-            if (
-                self.settings.is_cursed_release
-                and self.safety_tripped
-                and self.settings.exit_on_safety_trip
-                and (now - self.trip_ts >= 2.5)
-            ):
-                logger.error("Exiting cursed release with code 42 so AdmiralOS triggers probation rollback")
-                os._exit(42)
+    def _begin(self) -> None:
+        self.can_start = False
+        self.started = time.monotonic()
+        self.drill_active = not self.settings.is_cursed_release
+        self.mode = "CHAOS_DRILL" if self.drill_active else "PROBATION_CHAOS"
+        self.voice.say("Was that tested?" if self.drill_active else "Who approved this release?")
 
-            await asyncio.sleep(0.15)
-
-    def _handle_safety_trip(self, reason: str) -> None:
+    def _handle_safety_trip(self, reason, s) -> None:
         self.safety_tripped = True
         self.trip_reason = reason
-        self.trip_ts = time.time()
-        self.mode = "SAFETY_TRIPPED"
-
-        mcu_snap = self.mcu.snapshot()
-        # Immediately halt further downward travel at current position
-        self.mcu.command(
-            anvil_pct=min(mcu_snap.anvil_pct, self.settings.danger_anvil_pct),
-            alarm="RED",
-            relay=True,
-            beep=2,
-        )
-
-        if not self._incident_recorded_this_cycle:
-            self._incident_recorded_this_cycle = True
-            incident_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-            snapshot_path = self.settings.incidents_dir / f"crashcam_{incident_id}.jpg"
-            failed_ver = (
-                self.settings.release_version
-                if self.settings.is_cursed_release
-                else "2.0.0-yolo-drill"
-            )
-            failed_msg = (
-                self.settings.commit_message
-                if self.settings.is_cursed_release
-                else "chore(drill): blue RFID chaos drill - test physical safety rollback"
-            )
-
-            self.vision.set_anvil_hint(mcu_snap.anvil_pct)
-            self.vision.capture_crash_snapshot(
-                snapshot_path,
-                release_version=failed_ver,
-                commit_author=self.settings.commit_author,
-                commit_message=failed_msg,
-                trip_reason=reason,
-                anvil_pct=mcu_snap.anvil_pct,
-            )
-
-            incident = {
-                "incident_id": incident_id,
-                "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                "failed_version": failed_ver,
-                "restored_version": "1.0.0-safe",
-                "commit_author": self.settings.commit_author,
-                "commit_sha": self.settings.commit_sha if self.settings.is_cursed_release else "drill01",
-                "commit_message": failed_msg,
-                "repo_url": self.settings.repo_url,
-                "trip_reason": reason,
-                "anvil_pct": round(mcu_snap.anvil_pct, 1),
-                "ldr_raw": mcu_snap.ldr_raw,
-                "tilt_hits": mcu_snap.tilt_hits,
-                "temp_c": mcu_snap.temp_c,
-                "snapshot_path": str(snapshot_path),
-                "barnaby_quote": (
-                    f"Physical invariant {reason} tripped at {mcu_snap.anvil_pct:.1f}% anvil descent! "
-                    "Black-Box Cage Cam captured the Foam Anvil inches above my hard hat before "
-                    "AdmiralOS automatic rollback saved my feathers."
-                ),
-            }
-            tmp_file = self.settings.pending_rollback_file.with_suffix(".tmp")
-            tmp_file.write_text(json.dumps(incident, indent=2), encoding="utf-8")
-            tmp_file.replace(self.settings.pending_rollback_file)
-            logger.warning("Safety trip recorded to surviving /data volume: %s", reason)
-
-        self.voice.say(f"Physical safety violation! {reason.replace('_', ' ')}. Requesting Admiral rollback now!")
-
-    def _recover_pending_rollback_if_present(self) -> bool:
-        pending = self.settings.pending_rollback_file
-        if not pending.is_file():
-            return False
-        try:
-            incident = json.loads(pending.read_text(encoding="utf-8"))
-        except Exception as exc:
-            logger.error("Corrupt pending_rollback.json (%s)", exc)
-            pending.unlink(missing_ok=True)
-            return False
-
-        incident["restored_version"] = self.settings.release_version
-        archived = self.settings.incidents_dir / f"incident_{incident.get('incident_id', 'recovered')}.json"
-        pending.replace(archived)
-
+        self.trip_ts = time.monotonic()
+        self.mode = "RETURNING" if self.drill_active else "SAFETY_TRIPPED"
         self.mcu.home()
+        self.voice.say("I asked for a raise.")
+        now = datetime.now(timezone.utc)
+        key = now.strftime("%Y%m%d-%H%M%S-%f")
+        path = self.settings.incidents_dir / f"crashcam_{key}.jpg"
+        cfg = self.settings
+        incident = {
+            "incident_id": key, "timestamp_utc": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "trip_epoch": now.timestamp(), "simulated": s.simulated,
+            "source": "Local drill" if self.drill_active else "Fault configuration",
+            "failed_version": cfg.release_version, "commit_author": cfg.commit_author,
+            "commit_sha": cfg.commit_sha, "repo_url": cfg.repo_url,
+            "commit_message": cfg.commit_message, "trip_reason": reason,
+            "anvil_pct": round(s.anvil_pct, 1), "ldr_raw": s.ldr_raw,
+            "tilt_hits": s.tilt_hits, "temp_c": s.temp_c, "snapshot_path": str(path),
+            "camera_live": self.vision.snapshot().camera_live,
+        }
+        self.pending = incident
+        self.drill_active = False
+        self.started = 0
+        self.home_samples = 0
+        self.last_sample = s.sample
+        pending = cfg.pending_rollback_file
+        temp = pending.with_suffix(".tmp")
+        temp.write_text(json.dumps(incident, indent=2))
+        temp.replace(pending)
+        try:
+            self.vision.capture_crash_snapshot(path, release_version=cfg.release_version,
+                commit_author=cfg.commit_author, commit_message=cfg.commit_message,
+                trip_reason=reason, anvil_pct=s.anvil_pct)
+        except Exception:
+            logger.exception("Frame unavailable")
+
+    def _finish_recovery(self) -> None:
+        incident = self.pending.copy()
+        incident["restored_version"] = self.settings.release_version
+        incident["recovery_s"] = round(max(0, time.time() - incident["trip_epoch"]), 2)
+        incident["home_confirmed"] = True
+        archive = self.settings.incidents_dir / ("incident_" + incident["incident_id"] + ".json")
+        archive.write_text(json.dumps(incident, indent=2))
+        self.settings.pending_rollback_file.unlink()
+        self.pending = None
         self.safety_tripped = False
         self.trip_reason = ""
-        self.mode = "ROLLED_BACK_SAFE"
-        self._incident_recorded_this_cycle = False
+        self.mode = "RECOVERED"
+        self.voice.say("Still employed.")
+        self.last_postmortem = {**incident, "print_status": "preparing"}
+        self.report_task = asyncio.create_task(self._report(incident))
 
-        cert = self.printer.generate_and_print(incident)
-        self.last_postmortem = {**incident, **cert}
-
-        self.voice.say(
-            f"Phew! Admiral O S automatically rolled back {incident.get('failed_version')} to "
-            f"{self.settings.release_version}. Rewinding anvil and printing the Black Box survival postmortem!"
-        )
-        return True
-
-    def _recover_from_drill(self) -> None:
-        self._recover_pending_rollback_if_present()
+    async def _report(self, incident):
+        try:
+            cert = await asyncio.to_thread(self.printer.generate_and_print, incident)
+            self.last_postmortem = {**incident, **cert}
+        except Exception:
+            logger.exception("Report generation failed")
+            self.last_postmortem = {**incident, "print_status": "failed"}
 
     def start_chaos_drill(self) -> dict:
-        if self.settings.is_cursed_release:
-            return self.status_dict()
-        self.safety_tripped = False
-        self.trip_reason = ""
-        self._incident_recorded_this_cycle = False
-        self.drill_active = True
-        self.mode = "CHAOS_DRILL"
-        self.voice.say(
-            "Chaos drill initiated! Simulating reckless Friday 5 P M deployment. Lowering foam anvil!"
-        )
+        if not self.mcu.snapshot().simulated or self.settings.is_cursed_release:
+            raise HTTPException(403, "Use the local hold button on the baseline rig.")
+        if self.health_report()[0] != 200 or self.started or self.printing:
+            raise HTTPException(409, "Wait for home and the previous report.")
+        self._begin()
         return self.status_dict()
 
+    @property
+    def printing(self):
+        return bool(self.last_postmortem and self.last_postmortem["print_status"] == "preparing")
+
     def reset_to_healthy(self) -> dict:
-        self.drill_active = False
-        self.safety_tripped = False
-        self.trip_reason = ""
-        self._incident_recorded_this_cycle = False
-        self.mode = "HEALTHY"
-        self.mcu.home()
-        self.voice.say("Senior S R E clearance accepted. All cage interlocks reset to green.")
+        if self.settings.is_cursed_release or not self.mcu.snapshot().simulated:
+            raise HTTPException(403, "Reset is only available in a simulated drill.")
+        if self.started:
+            self._handle_safety_trip("OPERATOR_STOP", self.mcu.snapshot())
+        elif not self.safety_tripped:
+            self.mcu.home()
+            self.mode = "HEALTHY"
         return self.status_dict()
 
     def _on_rfid_tap(self, uid: str, role: str) -> None:
@@ -307,18 +294,17 @@ class CanarySupervisor:
             self.reset_to_healthy()
 
     def health_report(self) -> tuple[int, dict]:
-        violations = self.evaluate_safety_invariants()
-        if violations and not self.safety_tripped:
-            self._handle_safety_trip("+".join(violations))
-        unhealthy = self.safety_tripped or bool(violations)
-        code = 503 if unhealthy else 200
-        return code, {
-            "status": "unhealthy" if unhealthy else "healthy",
-            "mode": self.mode,
+        s = self.mcu.snapshot()
+        problems = self.evaluate_safety_invariants(s)
+        if not self.started and (not s.home or s.steps or s.anvil_pct):
+            problems.append("HOME_UNCONFIRMED")
+        reason = self.record_error or self.trip_reason or " + ".join(problems)
+        unhealthy = self.safety_tripped or bool(reason)
+        return (503 if unhealthy else 200), {
+            "status": "unhealthy" if unhealthy else "healthy", "mode": self.mode,
             "release_version": self.settings.release_version,
             "release_channel": self.settings.release_channel,
-            "safety_tripped": unhealthy,
-            "trip_reason": self.trip_reason or "+".join(violations),
+            "safety_tripped": self.safety_tripped, "trip_reason": reason,
             "uptime_s": round(time.time() - self.boot_ts, 1),
         }
 
@@ -346,9 +332,9 @@ class CanarySupervisor:
                 "recommended_servo_deg": self.vision.snapshot().recommended_servo_deg,
                 "fps": self.vision.snapshot().fps,
             },
-            "rfid_cards": self.rfid_registry.cards,
+            "report_busy": self.printing,
             "last_postmortem": self.last_postmortem,
-            "has_postmortem_pdf": (self.settings.postmortems_dir / "latest.pdf").is_file(),
+            "has_postmortem_pdf": bool(self.last_postmortem and self.last_postmortem.get("pdf_path")),
         }
 
 
@@ -364,7 +350,7 @@ class WitnessSupervisor:
         self.events: list[dict] = []
         self.target_online: bool = False
         self.outage_started_ts: float | None = None
-        self.last_rollback_duration_s: float | None = None
+        self.last_outage_duration_s: float | None = None
         self.last_seen_version: str = "unknown"
         self._stop = False
 
@@ -382,15 +368,15 @@ class WitnessSupervisor:
                         self._record("OUTAGE_DETECTED", f"{ver} reported {data.get('trip_reason')}")
                     elif healthy and self.outage_started_ts is not None:
                         dur = round(now - self.outage_started_ts, 2)
-                        self.last_rollback_duration_s = dur
+                        self.last_outage_duration_s = dur
                         self.outage_started_ts = None
-                        self._record("ROLLBACK_RECOVERED", f"Restored to {ver} in {dur}s")
+                        self._record("SERVICE_RECOVERED", f"Restored to {ver} in {dur}s")
                     self.target_online = True
                     self.last_seen_version = ver
                 except Exception:
                     if self.outage_started_ts is None:
                         self.outage_started_ts = now
-                        self._record("CONTAINER_UNREACHABLE", "Primary canary restarting / rolling back")
+                        self._record("CONTAINER_UNREACHABLE", "No response from the primary")
                     self.target_online = False
                 await asyncio.sleep(0.75)
 
@@ -406,173 +392,7 @@ class WitnessSupervisor:
         del self.events[40:]
 
 
-EDGEWIRE_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>CanaryOS // Barnaby Physical Deployment Canary</title>
-<style>
-  :root {
-    --bg: #0b101b; --panel: #131b2e; --border: #263452;
-    --txt: #e2e8f0; --muted: #94a3b8;
-    --green: #34d399; --red: #f87171; --amber: #fbbf24; --blue: #38bdf8;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
-    background: var(--bg); color: var(--txt);
-  }
-  header {
-    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-    padding: 14px 22px; background: #070b14; border-bottom: 2px solid var(--border);
-  }
-  .badge {
-    padding: 6px 12px; border-radius: 999px; font-weight: 700; font-size: 13px;
-    background: #064e3b; color: #a7f3d0;
-  }
-  .badge.bad { background: #7f1d1d; color: #fecaca; animation: pulse 0.6s infinite alternate; }
-  @keyframes pulse { from { opacity: 1; } to { opacity: 0.55; } }
-  main {
-    max-width: 1280px; margin: 18px auto; padding: 0 16px;
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px;
-  }
-  .card {
-    background: var(--panel); border: 1px solid var(--border);
-    border-radius: 12px; padding: 16px;
-  }
-  h2 { margin: 0 0 12px; font-size: 15px; letter-spacing: 0.04em; color: var(--blue); text-transform: uppercase; }
-  .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-  button, a.btn {
-    cursor: pointer; border: 1px solid var(--border); border-radius: 8px;
-    padding: 9px 13px; font-weight: 600; font-size: 13px; color: var(--txt);
-    background: #1e293b; text-decoration: none; display: inline-block;
-  }
-  button.danger { background: #991b1b; border-color: #ef4444; }
-  button.good { background: #065f46; border-color: #10b981; }
-  img.feed { width: 100%; border-radius: 8px; border: 1px solid var(--border); background: #000; }
-  .kv { display: grid; grid-template-columns: 150px 1fr; row-gap: 6px; font-size: 13px; }
-  .kv span.k { color: var(--muted); }
-  .quote {
-    margin-top: 12px; padding: 10px 12px; border-left: 3px solid var(--amber);
-    background: #0b1324; border-radius: 6px; font-size: 13px;
-  }
-</style>
-</head>
-<body>
-<header>
-  <div>
-    <strong style="font-size:18px;">CANARYOS // BARNABY PHYSICAL DEPLOYMENT CANARY</strong>
-    <div style="font-size:12px;color:var(--muted);">AdmiralOS Physical Safety Supervisor &middot; EdgeWire Zero-Port Cockpit</div>
-  </div>
-  <div id="healthBadge" class="badge">CONNECTING...</div>
-</header>
-
-<main>
-  <section class="card">
-    <h2>Live Birdcage Digital Twin (Synced w/ UNO R3)</h2>
-    <svg viewBox="0 0 360 280" style="width:100%;background:#090e18;border-radius:8px;border:1px solid #22304d;">
-      <rect x="70" y="16" width="220" height="248" rx="18" fill="none" stroke="#475569" stroke-width="4"/>
-      <line x1="180" y1="16" x2="180" y2="90" id="winchRope" stroke="#cbd5e1" stroke-width="3"/>
-      <!-- Foam Anvil of Tech Debt -->
-      <g id="anvilGroup" transform="translate(130, 30)">
-        <polygon points="10,0 90,0 100,32 0,32" fill="#64748b" stroke="#e2e8f0" stroke-width="2"/>
-        <text x="50" y="21" font-size="11" font-weight="bold" fill="#fff" text-anchor="middle">TECH DEBT</text>
-      </g>
-      <!-- Danger Tripwire -->
-      <line x1="76" y1="188" x2="284" y2="188" stroke="#ef4444" stroke-dasharray="5,5" stroke-width="1.5"/>
-      <text x="82" y="183" font-size="9" fill="#ef4444">84% SAFETY HEALTHCHECK TRIPWIRE</text>
-      <!-- Perch & Barnaby -->
-      <rect x="95" y="236" width="170" height="7" rx="3" fill="#b45309"/>
-      <g id="barnabyGroup" transform="translate(180, 212)">
-        <circle cx="0" cy="0" r="24" fill="#facc15"/>
-        <!-- Hard hat -->
-        <path d="M -22 -10 A 22 20 0 0 1 22 -10 Z" fill="#f59e0b" stroke="#fef08a" stroke-width="1.5"/>
-        <rect x="-26" y="-12" width="52" height="4" rx="2" fill="#d97706"/>
-        <circle id="eyeL" cx="-8" cy="-1" r="4" fill="#0f172a"/>
-        <circle id="eyeR" cx="8" cy="-1" r="4" fill="#0f172a"/>
-        <polygon points="-5,6 5,6 0,14" fill="#ea580c"/>
-      </g>
-    </svg>
-    <div class="quote" id="subtitleBox">BARNABY: "Initializing cage sensors..."</div>
-    <div class="btns">
-      <button class="danger" onclick="act('/api/drill/start')">Tap Blue RFID (Chaos &amp; Rollback Drill)</button>
-      <button class="good" onclick="act('/api/drill/reset')">Tap White SRE Card (Reset Safe)</button>
-      <button onclick="act('/api/sim/trip_limit')">Trip Hard-Hat Limit Switch</button>
-      <button onclick="act('/api/postmortems/reprint')">Print Color Postmortem (Epson L3110)</button>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>7-Inch HDMI KMS/DRM Screen &amp; Black-Box Cage Crash-Cam (Face-Free)</h2>
-    <img class="feed" id="hudImg" src="/api/hud.jpg" alt="7-inch HDMI HUD" style="margin-bottom:10px;" />
-    <img class="feed" src="/api/camera.mjpg" alt="USB V4L2 Cage Crash-Cam Feed" />
-  </section>
-
-  <section class="card">
-    <h2>AdmiralOS Probation &amp; MCU Telemetry</h2>
-    <div class="kv" id="telemetryKv"></div>
-    <h2 style="margin-top:16px;">Latest Rollback Survival Certificate</h2>
-    <div id="certLinks" style="margin-bottom:8px;font-size:13px;color:var(--muted);">No rollback incident recorded yet.</div>
-    <img class="feed" id="certPreview" style="display:none;" alt="Postmortem Certificate Preview" />
-  </section>
-</main>
-
-<script>
-async function act(url) {
-  await fetch(url, { method: 'POST' });
-  await refresh();
-}
-async function refresh() {
-  try {
-    const r = await fetch('/api/status');
-    const s = await r.json();
-    const b = document.getElementById('healthBadge');
-    b.textContent = `${s.status.toUpperCase()} // ${s.mode} // ${s.release_version} (/healthz -> ${s.http_health_code})`;
-    b.className = s.http_health_code === 200 ? 'badge' : 'badge bad';
-
-    const pct = s.mcu.anvil_pct || 0;
-    const anvilY = 24 + (pct / 100.0) * 145;
-    document.getElementById('anvilGroup').setAttribute('transform', `translate(130, ${anvilY})`);
-    document.getElementById('winchRope').setAttribute('y2', anvilY);
-
-    const gaze = ((90 - (s.mcu.head_deg || 90)) / 55.0) * 6;
-    document.getElementById('eyeL').setAttribute('cx', -8 + gaze);
-    document.getElementById('eyeR').setAttribute('cx', 8 + gaze);
-    document.getElementById('subtitleBox').textContent = `BARNABY: "${s.subtitle}"`;
-    document.getElementById('hudImg').src = '/api/hud.jpg?t=' + Date.now();
-
-    const rows = [
-      ['MCU Link', `${s.mcu.port} (${s.mcu.simulated ? 'Digital Twin' : 'Hardware UNO R3'})`],
-      ['Anvil Winch', `${pct.toFixed(1)}% (Trip >= ${s.danger_anvil_pct}%)`],
-      ['Head Servo', `${s.mcu.head_deg} deg (Cage motion: ${s.vision.motion_detected})`],
-      ['Limit Switch', s.mcu.limit_hit ? 'TRIPPED!' : 'Clear'],
-      ['LDR Optical Beam', `${s.mcu.ldr_raw} / 1023`],
-      ['Perch Vibration', `${s.mcu.tilt_hits} hits`],
-      ['Cage Temp', `${s.mcu.temp_c} C`],
-      ['Commit Blame', `@${s.commit_author} (${s.commit_sha})`],
-      ['Last RFID Tap', s.mcu.last_rfid_uid ? `${s.mcu.last_rfid_uid} (${s.mcu.last_rfid_role})` : 'None'],
-    ];
-    document.getElementById('telemetryKv').innerHTML = rows
-      .map(([k, v]) => `<span class="k">${k}</span><span>${v}</span>`).join('');
-
-    if (s.has_postmortem_pdf) {
-      const pm = s.last_postmortem || {};
-      document.getElementById('certLinks').innerHTML =
-        `<a class="btn" href="/api/postmortems/latest.pdf" target="_blank">Download A4 Color Postmortem PDF</a> ` +
-        `<span style="margin-left:8px;">Print status: <strong>${pm.print_status || 'archived'}</strong></span>`;
-      const img = document.getElementById('certPreview');
-      img.style.display = 'block';
-      img.src = '/api/postmortems/latest.png?t=' + (pm.incident_id || 'latest');
-    }
-  } catch (e) {}
-}
-setInterval(refresh, 450);
-refresh();
-</script>
-</body>
-</html>
-"""
+EDGEWIRE_HTML = Path(__file__).with_name("station.html").read_text(encoding="utf-8")
 
 
 def create_app(
@@ -606,7 +426,7 @@ def create_app(
                 "target_url": witness.target_url,
                 "target_online": witness.target_online,
                 "last_seen_version": witness.last_seen_version,
-                "last_rollback_duration_s": witness.last_rollback_duration_s,
+                "last_outage_duration_s": witness.last_outage_duration_s,
                 "events": witness.events,
             }
 
@@ -620,6 +440,8 @@ def create_app(
         supervisor._task = asyncio.create_task(supervisor.run_loop())
         yield
         supervisor.stop_hardware()
+        if supervisor.report_task:
+            await supervisor.report_task
         if supervisor._task:
             supervisor._task.cancel()
 
@@ -666,43 +488,19 @@ def create_app(
 
     @app.post("/api/sim/{event_type}")
     async def api_sim_event(event_type: str):
+        if cfg.simulate_hardware != "true":
+            raise HTTPException(403, "Simulation disabled")
         try:
-            return supervisor.mcu.inject_simulated_event(event_type)
+            result = supervisor.mcu.inject_simulated_event(event_type)
+            supervisor.tick()
+            return result
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/postmortems/reprint")
-    async def api_reprint():
-        if supervisor.last_postmortem:
-            incident = dict(supervisor.last_postmortem)
-        else:
-            snap = cfg.incidents_dir / "crashcam_manual.jpg"
-            supervisor.vision.capture_crash_snapshot(
-                snap,
-                release_version=cfg.release_version,
-                commit_author=cfg.commit_author,
-                commit_message="manual: test Epson L3110 color survival certificate print",
-                trip_reason="MANUAL_AUDIT_TEST",
-                anvil_pct=supervisor.mcu.snapshot().anvil_pct,
-            )
-            incident = {
-                "incident_id": datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S"),
-                "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                "failed_version": "2.0.0-test",
-                "restored_version": cfg.release_version,
-                "commit_author": cfg.commit_author,
-                "commit_sha": cfg.commit_sha,
-                "commit_message": "manual: test Epson L3110 color survival certificate print",
-                "repo_url": cfg.repo_url,
-                "trip_reason": "MANUAL_AUDIT_TEST",
-                "anvil_pct": supervisor.mcu.snapshot().anvil_pct,
-                "ldr_raw": supervisor.mcu.snapshot().ldr_raw,
-                "tilt_hits": supervisor.mcu.snapshot().tilt_hits,
-                "temp_c": supervisor.mcu.snapshot().temp_c,
-                "snapshot_path": str(snap),
-            }
-        cert = supervisor.printer.generate_and_print(incident)
-        supervisor.last_postmortem = {**incident, **cert}
+    @app.get("/api/postmortems/latest.json")
+    async def report_json():
+        if not supervisor.last_postmortem:
+            raise HTTPException(404, "No completed incident this session")
         return supervisor.last_postmortem
 
     @app.get("/api/postmortems/latest.pdf")

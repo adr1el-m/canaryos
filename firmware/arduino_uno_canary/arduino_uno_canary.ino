@@ -1,346 +1,199 @@
-/*
- * CanaryOS — Arduino UNO R3 Real-Time Safety & Actuator Co-Processor
- *
- * Zero external JSON libraries required! Only install "MFRC522" by GithubCommunity
- * via Arduino IDE Library Manager (Tools -> Manage Libraries -> MFRC522).
- *
- * Exact Pin Map (Zero conflicts):
- *   D0, D1         : USB Serial to Raspberry Pi 5 (115200 baud)
- *   D2, D3, D4, D5 : ULN2003 Stepper Driver IN1..IN4 (28BYJ-48 Foam Anvil Doom Winch)
- *   D6             : 9g SG90 Micro Servo (Barnaby's Animatronic Head)
- *   D7             : Relay Module IN (Mechanical Red-Alert Clacker)
- *   D8             : Buzzer (+ to D8, - to GND)
- *   D9..D13        : RC522 RFID (RST=D9, SDA/SS=D10, MOSI=D11, MISO=D12, SCK=D13)
- *                    *** IMPORTANT: Wire RC522 VCC to UNO 3.3V, NOT 5V! ***
- *   A0             : Photoresistor voltage divider (5V -> LDR -> A0 -> 10k resistor -> GND)
- *   A1             : LM35 Temperature Sensor (5V, OUT -> A1, GND)
- *   A2, A3         : RGB LED Red (A2) & Green (A3) via 220-ohm resistors
- *   A4             : Key Button Hard-Hat Limit Switch (between A4 and GND, INPUT_PULLUP)
- *   A5             : Ball Tilt/Vibration Switch on Perch (between A5 and GND, INPUT_PULLUP)
- */
-
-#include <Arduino.h>
-#include <SPI.h>
+// Barnaby / Uno R3, protocol 2. Read docs/bench.md BEFORE connecting motor power.
+// 0 = bench only. Set a measured stroke in half-steps after the unloaded tests.
+#ifndef TRAVEL_STEPS
+#define TRAVEL_STEPS 0
+#endif
+#ifndef USE_HEAD
+#define USE_HEAD 0
+#endif
+#if USE_HEAD
 #include <Servo.h>
-#include <MFRC522.h>
+Servo head;
+#endif
+#include <Arduino.h>
+#include <string.h>
+#include <stdlib.h>
 
-// --- Pin Definitions ---
-const uint8_t PIN_STEP_1    = 2;
-const uint8_t PIN_STEP_2    = 3;
-const uint8_t PIN_STEP_3    = 4;
-const uint8_t PIN_STEP_4    = 5;
-const uint8_t PIN_SERVO     = 6;
-const uint8_t PIN_RELAY     = 7;
-const uint8_t PIN_BUZZER    = 8;
-const uint8_t PIN_RFID_RST  = 9;
-const uint8_t PIN_RFID_SS   = 10;
+static_assert(TRAVEL_STEPS >= 0 && TRAVEL_STEPS <= 12000, "invalid stroke");
+const byte HOLD_PIN = 7, TOP_PIN = 8, LOWER_PIN = A4, BALL_PIN = A5;
+const byte RED_PIN = A2, GREEN_PIN = A3;
+const byte phases[] = {1,3,2,6,4,12,8,9};
+const int stroke = TRAVEL_STEPS;
+bool ballDown = false, limitLatched = false;
+const unsigned long STEP_US = 2000;
+int position = 0, target = 0, peak = 0, jog = 0, backoff = 0;
+bool home = false, lower = false, held = false, returning = false;
+bool ready = false, locked = true, topCleared = false, fault = false, alarm = false;
+unsigned long lastCommand, lastStep, lastReport, lastBall, buttonChange, windowStart;
+byte hits = 0, countHits = 0, headAngle = 90;
+bool lastHeld = false;
+char line[96];
+byte used = 0;
+bool overflow = false;
 
-const uint8_t PIN_LDR       = A0;
-const uint8_t PIN_LM35      = A1;
-const uint8_t PIN_LED_R     = A2;
-const uint8_t PIN_LED_G     = A3;
-const uint8_t PIN_LIMIT_BTN = A4;
-const uint8_t PIN_BALL_SW   = A5;
-
-// Adjust MAX_WINCH_STEPS to match string spool travel above Barnaby's cage
-// (4096 half-steps = 1 full 360-degree revolution on 28BYJ-48)
-const long MAX_WINCH_STEPS = 6144L;
-const bool RELAY_ACTIVE_HIGH = true;
-
-// 8-phase half-step sequence for smooth 28BYJ-48 torque
-const uint8_t HALF_STEP_SEQ[8][4] = {
-  {1, 0, 0, 0},
-  {1, 1, 0, 0},
-  {0, 1, 0, 0},
-  {0, 1, 1, 0},
-  {0, 0, 1, 0},
-  {0, 0, 1, 1},
-  {0, 0, 0, 1},
-  {1, 0, 0, 1}
-};
-
-Servo headServo;
-MFRC522 rfid(PIN_RFID_SS, PIN_RFID_RST);
-bool rfidPresent = false;
-
-// --- Actuator & Sensor State ---
-long currentSteps = 0;
-long targetSteps  = 0;
-int headAngleDeg  = 90;
-String alarmState = "GREEN";
-bool relayOn      = false;
-
-unsigned long lastStepMicros     = 0;
-unsigned long lastTelemetryMs    = 0;
-unsigned long lastHostCommandMs  = 0;
-unsigned long tiltWindowStartMs  = 0;
-
-int lastBallLevel = HIGH;
-int tiltEdgesInWindow = 0;
-int reportedTiltHits  = 0;
-
-String rxLine = "";
-String pendingRfidUid = "";
-
-void setStepperCoilsOff() {
-  digitalWrite(PIN_STEP_1, LOW);
-  digitalWrite(PIN_STEP_2, LOW);
-  digitalWrite(PIN_STEP_3, LOW);
-  digitalWrite(PIN_STEP_4, LOW);
+void coils(byte mask) {
+  for (byte i=0; i<4; i++) digitalWrite(2+i, (mask >> i) & 1);
 }
-
-void applyOutputs() {
-  if (alarmState == "RED") {
-    digitalWrite(PIN_LED_R, HIGH);
-    digitalWrite(PIN_LED_G, LOW);
-  } else if (alarmState == "AMBER") {
-    digitalWrite(PIN_LED_R, HIGH);
-    digitalWrite(PIN_LED_G, HIGH);
+void halt() {
+  fault = locked = true;
+  returning = false;
+  target = position;
+  coils(0);
+}
+void retract() {
+  locked = true;
+  target = 0;
+  if (position > 0 && !fault) returning = true;
+}
+void inputs() {
+  home = digitalRead(TOP_PIN) == LOW;     // NO to ground
+  lower = digitalRead(LOWER_PIN) == HIGH; // NC to ground, open = stop
+  bool pressed = digitalRead(HOLD_PIN) == LOW;
+  if (pressed != lastHeld) {
+    lastHeld = pressed;
+    buttonChange = millis();
+  }
+  held = pressed && millis() - buttonChange > 40;
+  if (home && lower) halt();
+  if (!pressed) {
+    if (position || target) retract();
+    else if (home && !fault && !lower && millis() - buttonChange > 50) {
+      locked = false;
+      ready = true;
+    }
+  }
+  if (lower) limitLatched = true;
+  if (lower || (stroke && millis() - lastCommand > 800 && (position || target))) retract();
+  if (!home && position > 0) topCleared = true;
+  if (position == 0 && !home && !returning) ready = false;
+  if (home && topCleared && !returning && position > 0) halt();
+  if (home && position > 64 && !topCleared) halt();
+  bool ball = digitalRead(BALL_PIN) == LOW;
+  if (ball && !ballDown && millis() - lastBall > 80) {
+    if (countHits < 250) countHits++;
+    lastBall = millis();
+  }
+  ballDown = ball;
+  if (millis() - windowStart >= 2000) {
+    hits = countHits;
+    countHits = 0;
+    windowStart = millis();
+  }
+  digitalWrite(RED_PIN, fault || lower || alarm);
+  digitalWrite(GREEN_PIN, home && !fault && !lower && !alarm);
+}
+void moveWinch() {
+  if (fault) return;
+  if (returning && home) {
+    position = target = backoff = 0;
+    topCleared = returning = false;
+    coils(0);
+    return;
+  }
+  if (!returning && (position >= target || lower || !held || locked || !ready)) {
+    if (!position) coils(0);
+    return;
+  }
+  if (micros() - lastStep < STEP_US) return;
+  lastStep = micros();
+  if (returning) {
+    if (position > 0) position--;
+    else if (++backoff > 32) { halt(); return; }
   } else {
-    digitalWrite(PIN_LED_R, LOW);
-    digitalWrite(PIN_LED_G, HIGH);
+    if (!position) peak = 0;
+    position++;
+    peak = max(position, peak);
   }
-
-  bool driveLevel = RELAY_ACTIVE_HIGH ? relayOn : !relayOn;
-  digitalWrite(PIN_RELAY, driveLevel ? HIGH : LOW);
+  coils(phases[(position - backoff) & 7]);
 }
-
-void stepWinchNonBlocking() {
-  bool limitTripped = (digitalRead(PIN_LIMIT_BTN) == LOW);
-
-  // HARDWARE SAFETY INTERLOCK: Never step downward when Hard-Hat Limit Switch is pressed!
-  if (limitTripped && targetSteps > currentSteps) {
-    targetSteps = currentSteps;
-  }
-
-  if (currentSteps == targetSteps) {
-    setStepperCoilsOff();
+void handleLine() {
+  // The Pi emits compact, fixed-order JSON. Reject partial and unrelated lines.
+  if (!strcmp(line, "{\"cmd\":\"HOME\"}")) {
+    if (stroke) { retract(); alarm = false; }
     return;
   }
-
-  unsigned long nowUs = micros();
-  if (nowUs - lastStepMicros < 1250UL) { // ~800 half-steps/sec smooth travel
+  if (!stroke && !strncmp(line, "JOG ", 4) && home && !held && !fault) {
+    char *end;
+    long n = strtol(line+4, &end, 10);
+    jog = (!*end && n >= 1 && n <= 12000) ? n : 0;
     return;
   }
-  lastStepMicros = nowUs;
-
-  if (targetSteps > currentSteps) {
-    currentSteps++;
-  } else {
-    currentSteps--;
+  const char prefix[] = "{\"cmd\":\"SET\",\"pct\":";
+  if (!stroke || strncmp(line, prefix, sizeof(prefix)-1)) return;
+  char *start = line + sizeof(prefix)-1, *end;
+  long pct = strtol(start, &end, 10);
+  if (start == end || strncmp(end, ",\"head\":", 8)) return;
+  start = end+8;
+  long angle = strtol(start, &end, 10);
+  if (start == end || strncmp(end, ",\"red\":", 7)) return;
+  start = end+7;
+  long red = strtol(start, &end, 10);
+  if (start == end || strcmp(end, "}") ||
+       pct < 0 || pct > 92 || angle < 35 || angle > 145) return;
+  lastCommand = millis();
+  alarm = red != 0;
+  if (pct == 0) { if (position || target) retract(); }
+  else if (ready && held && !locked && !lower && !returning && !fault)
+    target = min((long)stroke * pct / 100, (long)stroke * 87 / 100);
+#if USE_HEAD
+  if (!fault && !lower) {
+    headAngle = constrain(angle, 60, 120);
+    head.write(headAngle);
   }
-  if (currentSteps < 0) currentSteps = 0;
-  if (currentSteps > MAX_WINCH_STEPS) currentSteps = MAX_WINCH_STEPS;
-
-  uint8_t phase = (uint8_t)(currentSteps & 0x07);
-  digitalWrite(PIN_STEP_1, HALF_STEP_SEQ[phase][0]);
-  digitalWrite(PIN_STEP_2, HALF_STEP_SEQ[phase][1]);
-  digitalWrite(PIN_STEP_3, HALF_STEP_SEQ[phase][2]);
-  digitalWrite(PIN_STEP_4, HALF_STEP_SEQ[phase][3]);
+#endif
 }
-
-void pollSensors() {
-  unsigned long nowMs = millis();
-  int ballNow = digitalRead(PIN_BALL_SW);
-  if (ballNow != lastBallLevel) {
-    lastBallLevel = ballNow;
-    tiltEdgesInWindow++;
-  }
-  if (nowMs - tiltWindowStartMs >= 2000UL) {
-    reportedTiltHits = tiltEdgesInWindow / 2;
-    tiltEdgesInWindow = 0;
-    tiltWindowStartMs = nowMs;
-  }
-
-  if (!rfidPresent) return;
-  if (rfid.PICC_IsNewCardPresent() && rfid.PICC_ReadCardSerial()) {
-    String uid = "";
-    for (byte i = 0; i < rfid.uid.size; i++) {
-      if (rfid.uid.uidByte[i] < 0x10) uid += "0";
-      uid += String(rfid.uid.uidByte[i], HEX);
-    }
-    uid.toUpperCase();
-    pendingRfidUid = uid;
-    tone(PIN_BUZZER, 1850, 90);
-    rfid.PICC_HaltA();
-    rfid.PCD_StopCrypto1();
-  }
+void report() {
+  Serial.print(F("{\"t\":\"STATE\",\"protocol\":2,\"steps\":"));
+  Serial.print(position);
+  Serial.print(F(",\"stroke\":")); Serial.print(stroke);
+  Serial.print(F(",\"peak\":")); Serial.print(peak);
+  Serial.print(F(",\"home\":")); Serial.print(home);
+  Serial.print(F(",\"armed\":")); Serial.print(held && ready && !locked);
+  Serial.print(F(",\"fault\":")); Serial.print(fault);
+  Serial.print(F(",\"limit_hit\":")); Serial.print(lower || limitLatched);
+  Serial.print(F(",\"head_deg\":")); Serial.print(headAngle);
+  Serial.print(F(",\"tilt_hits\":")); Serial.print(hits);
+  Serial.print(F(",\"ldr\":")); Serial.print(analogRead(A0));
+  Serial.print(F(",\"temp_c\":")); Serial.print(analogRead(A1)*500.0/1023.0,1);
+  Serial.println('}');
+  limitLatched = false;
 }
-
-// Lightweight helper to extract numeric value from flat JSON key
-bool extractNumber(const String &json, const char *key, float &outVal) {
-  String token = String("\"") + key + "\":";
-  int idx = json.indexOf(token);
-  if (idx < 0) return false;
-  int start = idx + token.length();
-  while (start < (int)json.length() && json[start] == ' ') start++;
-  int end = start;
-  while (end < (int)json.length() &&
-         (isDigit(json[end]) || json[end] == '.' || json[end] == '-')) {
-    end++;
-  }
-  if (end == start) return false;
-  outVal = json.substring(start, end).toFloat();
-  return true;
-}
-
-bool extractString(const String &json, const char *key, String &outStr) {
-  String token = String("\"") + key + "\":\"";
-  int idx = json.indexOf(token);
-  if (idx < 0) return false;
-  int start = idx + token.length();
-  int end = json.indexOf('"', start);
-  if (end < 0) return false;
-  outStr = json.substring(start, end);
-  return true;
-}
-
-void handleJsonLine(const String &line) {
-  lastHostCommandMs = millis();
-
-  String cmd = "";
-  extractString(line, "cmd", cmd);
-
-  if (cmd == "HOME") {
-    targetSteps = 0;
-    headAngleDeg = 90;
-    headServo.write(headAngleDeg);
-    alarmState = "GREEN";
-    relayOn = false;
-    applyOutputs();
-    tone(PIN_BUZZER, 1320, 80);
-    return;
-  }
-
-  if (cmd == "PING") {
-    return;
-  }
-
-  if (cmd == "SET") {
-    float val = 0.0f;
-    if (extractNumber(line, "anvil_pct", val)) {
-      if (val < 0.0f) val = 0.0f;
-      if (val > 100.0f) val = 100.0f;
-      targetSteps = (long)((val / 100.0f) * (float)MAX_WINCH_STEPS);
-    }
-    if (extractNumber(line, "head_deg", val)) {
-      int deg = constrain((int)val, 35, 145);
-      if (abs(deg - headAngleDeg) >= 2) {
-        headAngleDeg = deg;
-        headServo.write(headAngleDeg);
-      }
-    }
-    String newAlarm = "";
-    if (extractString(line, "alarm", newAlarm)) {
-      alarmState = newAlarm;
-    }
-    if (extractNumber(line, "relay", val)) {
-      relayOn = ((int)val != 0);
-    }
-    if (extractNumber(line, "beep", val)) {
-      int beepMode = (int)val;
-      if (beepMode == 1) tone(PIN_BUZZER, 980, 70);
-      else if (beepMode >= 2) tone(PIN_BUZZER, 1560, 180);
-    }
-    applyOutputs();
-  }
-}
-
-void emitTelemetry() {
-  bool limitHit = (digitalRead(PIN_LIMIT_BTN) == LOW);
-  int ldrRaw = analogRead(PIN_LDR);
-  int lm35Raw = analogRead(PIN_LM35);
-
-  // Convert LM35 (10 mV / deg C @ 5.0V ADC); guard against floating unconnected pin
-  float tempC = (lm35Raw * (5.0f / 1023.0f)) * 100.0f;
-  if (tempC < 5.0f || tempC > 85.0f) {
-    tempC = 26.5f;
-  }
-
-  float anvilPct = (100.0f * (float)currentSteps) / (float)MAX_WINCH_STEPS;
-
-  Serial.print("{\"t\":\"STATE\",\"anvil_pct\":");
-  Serial.print(anvilPct, 1);
-  Serial.print(",\"head_deg\":");
-  Serial.print(headAngleDeg);
-  Serial.print(",\"limit_hit\":");
-  Serial.print(limitHit ? 1 : 0);
-  Serial.print(",\"tilt_hits\":");
-  Serial.print(reportedTiltHits);
-  Serial.print(",\"ldr\":");
-  Serial.print(ldrRaw);
-  Serial.print(",\"temp_c\":");
-  Serial.print(tempC, 1);
-  Serial.print(",\"alarm\":\"");
-  Serial.print(alarmState);
-  Serial.print("\",\"relay\":");
-  Serial.print(relayOn ? 1 : 0);
-  Serial.print(",\"rfid\":\"");
-  Serial.print(pendingRfidUid);
-  Serial.println("\"}");
-
-  pendingRfidUid = "";
-}
-
 void setup() {
+  for (byte pin=2; pin<=5; pin++) pinMode(pin, OUTPUT);
+  coils(0);
+  pinMode(HOLD_PIN, INPUT_PULLUP);
+  pinMode(TOP_PIN, INPUT_PULLUP);
+  pinMode(LOWER_PIN, INPUT_PULLUP);
+  pinMode(BALL_PIN, INPUT_PULLUP);
+  pinMode(RED_PIN, OUTPUT);
+  pinMode(GREEN_PIN, OUTPUT);
   Serial.begin(115200);
-
-  pinMode(PIN_STEP_1, OUTPUT);
-  pinMode(PIN_STEP_2, OUTPUT);
-  pinMode(PIN_STEP_3, OUTPUT);
-  pinMode(PIN_STEP_4, OUTPUT);
-  setStepperCoilsOff();
-
-  pinMode(PIN_RELAY, OUTPUT);
-  pinMode(PIN_BUZZER, OUTPUT);
-  pinMode(PIN_LED_R, OUTPUT);
-  pinMode(PIN_LED_G, OUTPUT);
-
-  pinMode(PIN_LIMIT_BTN, INPUT_PULLUP);
-  pinMode(PIN_BALL_SW, INPUT_PULLUP);
-
-  headServo.attach(PIN_SERVO);
-  headServo.write(headAngleDeg);
-
-  SPI.begin();
-  rfid.PCD_Init();
-  byte v = rfid.PCD_ReadRegister(rfid.VersionReg);
-  rfidPresent = (v != 0x00 && v != 0xFF);
-
-  applyOutputs();
-  lastHostCommandMs = millis();
-  tiltWindowStartMs = millis();
-  tone(PIN_BUZZER, 1046, 80);
+#if USE_HEAD
+  head.attach(6);
+  head.write(90);
+#endif
 }
-
 void loop() {
-  while (Serial.available() > 0) {
-    char c = (char)Serial.read();
+  inputs();
+  if (Serial.available()) {
+    char c = Serial.read();
     if (c == '\n') {
-      rxLine.trim();
-      if (rxLine.startsWith("{")) {
-        handleJsonLine(rxLine);
-      }
-      rxLine = "";
-    } else if (rxLine.length() < 220) {
-      rxLine += c;
+      line[used] = 0;
+      if (!overflow) handleLine();
+      used = 0;
+      overflow = false;
+    } else if (c != '\r') {
+      if (used < sizeof(line)-1) line[used++] = c;
+      else overflow = true;
     }
   }
-
-  // DEADMAN WATCHDOG: If Linux crashes/reboots during rollback and stops pinging for >4.5s,
-  // automatically retract the Foam Anvil back to safe 0% home!
-  if (millis() - lastHostCommandMs > 4500UL && targetSteps > 0) {
-    targetSteps = 0;
-    alarmState = "AMBER";
-    relayOn = false;
-    applyOutputs();
+  if (!stroke && jog && ready && held && !locked && home && !lower && !fault) {
+    target = jog;
+    jog = 0;
   }
-
-  pollSensors();
-  stepWinchNonBlocking();
-
-  if (millis() - lastTelemetryMs >= 100UL || pendingRfidUid.length() > 0) {
-    lastTelemetryMs = millis();
-    emitTelemetry();
+  moveWinch();
+  if (millis()-lastReport >= 100) {
+    lastReport = millis();
+    report();
   }
 }
